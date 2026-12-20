@@ -1,4 +1,4 @@
-"""Cartesia Sonic TTS & dynamic paginated Voice Library discovery across te-IN, hi-IN, and en-IN."""
+"""Cartesia Sonic TTS & dynamic Voice Library discovery (Telugu, Hindi/Hinglish, and Indian English)."""
 
 from __future__ import annotations
 
@@ -21,21 +21,59 @@ CARTESIA_TTS_URL = "https://api.cartesia.ai/tts/bytes"
 CARTESIA_VOICES_URL = "https://api.cartesia.ai/voices"
 VOICE_CACHE_TTL_SECONDS = 600.0
 
-_CARTESIA_LANG_MAP = {
-    "te-IN": "te",
-    "hi-IN": "hi",
-    "en-IN": "en",
+_CARTESIA_LOCALE_MAP = {
+    "te-IN": "te-IN",
+    "hi-IN": "hi-IN",
+    "en-IN": "en-IN",
 }
+
+# Verified Indian-accent English customer-support female UUIDs from Cartesia library
+_EXTRA_INDIAN_ENGLISH_IDS = (
+    "3b554273-4299-48b9-9aaf-eefd438e3941",  # Simi (Indian English Female)
+    "ff1bb1a9-c582-4570-9670-5f46169d0fc8",  # Indian Customer Support Lady
+)
 
 _PREFERRED_NAMES_BY_LANG = {
     "te-IN": ["sindhu", "charan", "shanti", "vidya", "bhavani", "ramya", "deepthi", "divya", "pavan", "vikram", "sarika"],
-    "hi-IN": ["rohan", "sagar", "kabir", "dev", "varun", "kavya", "siya", "sana", "anika"],
-    "en-IN": ["sagar", "rohan", "daniel", "archie", "jacqueline", "katie", "jameson", "cathy", "henry", "carson", "sebastian", "mariana"],
+    "hi-IN": ["rohan", "sagar", "kavita", "lavanya", "meera", "siya", "dev", "rahul", "kabir", "sana", "anika"],
+    "en-IN": [
+        "aarav",
+        "simi",
+        "indian customer support lady",
+        "krishna",
+        "kavita",
+        "lavanya",
+        "rahul",
+        "dev",
+        "sagar",
+        "meera",
+        "siya",
+        "sindhu",
+        "rohan",
+    ],
 }
 
 _ALL_FEATURED_INDIAN_NAMES = {
     name for names in _PREFERRED_NAMES_BY_LANG.values() for name in names
 }
+
+_FOREIGN_ACCENT_MARKERS = (
+    "american",
+    "british",
+    "australian",
+    "irish",
+    "scottish",
+    "southern",
+    "new york",
+    "california",
+    "texas",
+    "midwest",
+    "london",
+    "yorkshire",
+    "south african",
+    "nigerian",
+    "canadian",
+)
 
 _VOICE_CACHE: dict[str, Any] = {
     "key_hash": "",
@@ -65,7 +103,31 @@ def _normalize_cartesia_lang_tag(raw_lang: str | None) -> str:
     return "en-IN"
 
 
-def _normalize_voice_entry(v: dict[str, Any]) -> dict[str, Any] | None:
+def _is_indian_english_candidate(v: dict[str, Any], source_query: str) -> bool:
+    """Keep ONLY Indian-accent English / Indian bilingual voices; exclude US/UK/AU foreign voices."""
+    raw_lang = str(v.get("language") or "").strip().lower()
+    desc = str(v.get("description") or "").strip().lower()
+    name = str(v.get("name") or "").strip().lower()
+    combined = f"{name} {desc}"
+
+    if raw_lang.startswith("en"):
+        if any(m in desc for m in _FOREIGN_ACCENT_MARKERS) and "indian" not in combined:
+            return False
+        if "indian" in combined or "accented" in desc:
+            return True
+        if source_query in ("en-IN", "en-in-extra"):
+            # Even inside en-IN / direct fetches, only trust Indian names/descriptions (avoid random US mocks)
+            return "indian" in combined or "accented" in desc or any(fn in name for fn in _ALL_FEATURED_INDIAN_NAMES)
+        return any(fn in name for fn in _PREFERRED_NAMES_BY_LANG["en-IN"])
+
+    # Verified Indian Hindi/Telugu bilingual speakers work cleanly with locale='en-IN'
+    if raw_lang.startswith(("hi", "te")):
+        return name in {"kavita", "lavanya", "meera", "siya", "dev", "sagar", "rahul", "rohan", "sindhu", "charan", "shanti"}
+
+    return False
+
+
+def _normalize_voice_entry(v: dict[str, Any], source_query: str = "") -> dict[str, Any] | None:
     vid = str(v.get("id") or "").strip()
     if not vid:
         return None
@@ -73,12 +135,17 @@ def _normalize_voice_entry(v: dict[str, Any]) -> dict[str, Any] | None:
     raw_lang = str(v.get("language") or "en").strip()
     desc = str(v.get("description") or "").strip()
     lower_name = name.lower()
-    is_target_lang = raw_lang.lower().startswith(("te", "hi", "en"))
     is_featured_name = any(fn in lower_name for fn in _ALL_FEATURED_INDIAN_NAMES)
-    if not is_target_lang:
+
+    if raw_lang.lower().startswith("te"):
+        lang_tag = "te-IN"
+    elif raw_lang.lower().startswith("hi"):
+        lang_tag = "hi-IN"
+    elif raw_lang.lower().startswith("en") and _is_indian_english_candidate(v, source_query):
+        lang_tag = "en-IN"
+    else:
         return None
 
-    lang_tag = _normalize_cartesia_lang_tag(raw_lang)
     return {
         "id": vid,
         "name": name,
@@ -88,6 +155,7 @@ def _normalize_voice_entry(v: dict[str, Any]) -> dict[str, Any] | None:
         "lang_tag": lang_tag,
         "gender": str(v.get("gender") or ""),
         "is_featured": bool(v.get("is_featured")) or is_featured_name,
+        "indian_en_capable": _is_indian_english_candidate(v, source_query),
         "provider": "cartesia",
     }
 
@@ -95,15 +163,16 @@ def _normalize_voice_entry(v: dict[str, Any]) -> dict[str, Any] | None:
 def _rank_voices_for_lang(pool: list[dict[str, Any]], lang_tag: str) -> list[dict[str, Any]]:
     pref_order = _PREFERRED_NAMES_BY_LANG.get(lang_tag, [])
 
-    def _sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, int, str]:
         lower = item["name"].lower()
         pref_idx = len(pref_order)
         for idx, pname in enumerate(pref_order):
             if pname in lower:
                 pref_idx = idx
                 break
+        native_rank = 0 if item["lang_tag"] == lang_tag else 1
         feat_rank = 0 if item.get("is_featured") else 1
-        return (pref_idx, feat_rank, lower)
+        return (native_rank, pref_idx, feat_rank, lower)
 
     return sorted(pool, key=_sort_key)
 
@@ -111,29 +180,27 @@ def _rank_voices_for_lang(pool: list[dict[str, Any]], lang_tag: str) -> list[dic
 def _build_catalog_from_raw(
     raw_by_query: dict[str, list[dict[str, Any]]],
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], dict[str, str]]:
-    """Build combined voice list, per-language buckets (te-IN, hi-IN, en-IN), and defaults."""
+    """Build combined voice list, per-language buckets (te-IN, hi-IN, en-IN Indian-only), and defaults."""
     by_id: dict[str, dict[str, Any]] = {}
-    for raw_items in raw_by_query.values():
-        for raw in raw_items:
-            norm = _normalize_voice_entry(raw)
+    # Prefer direct en-IN / en-in-extra tags before generic queries if same ID appears twice
+    ordered_queries = ["en-IN", "en-in-extra", "te", "hi"] + [
+        k for k in raw_by_query.keys() if k not in ("en-IN", "en-in-extra", "te", "hi")
+    ]
+    for q_key in ordered_queries:
+        for raw in raw_by_query.get(q_key, []):
+            norm = _normalize_voice_entry(raw, source_query=q_key)
             if norm and norm["id"] not in by_id:
                 by_id[norm["id"]] = norm
 
     all_normalized = list(by_id.values())
-    voices_by_lang: dict[str, list[dict[str, Any]]] = {}
-    for lang_tag in ("te-IN", "hi-IN", "en-IN"):
-        native_bucket = [v for v in all_normalized if v["lang_tag"] == lang_tag]
-        # For English, also include featured bilingual Indian speakers (e.g. Rohan/Sagar) after native en voices
-        if lang_tag == "en-IN":
-            extra = [
-                v
-                for v in all_normalized
-                if v["lang_tag"] == "hi-IN" and v["name"].lower() in {"rohan", "sagar"}
-            ]
-            ranked = _rank_voices_for_lang(native_bucket, lang_tag) + extra
-        else:
-            ranked = _rank_voices_for_lang(native_bucket, lang_tag)
-        voices_by_lang[lang_tag] = ranked[:80]
+    voices_by_lang: dict[str, list[dict[str, Any]]] = {
+        "te-IN": _rank_voices_for_lang([v for v in all_normalized if v["lang_tag"] == "te-IN"], "te-IN")[:80],
+        "hi-IN": _rank_voices_for_lang([v for v in all_normalized if v["lang_tag"] == "hi-IN"], "hi-IN")[:80],
+        "en-IN": _rank_voices_for_lang(
+            [v for v in all_normalized if v["lang_tag"] == "en-IN" or v.get("indian_en_capable")],
+            "en-IN",
+        )[:80],
+    }
 
     defaults: dict[str, str] = {}
     for lang_tag in ("te-IN", "hi-IN", "en-IN"):
@@ -149,9 +216,13 @@ def _build_catalog_from_raw(
         for v in voices_by_lang[lang_tag]:
             if v["id"] not in seen_combined:
                 seen_combined.add(v["id"])
-                combined.append(v)
+                combined.append({k: val for k, val in v.items() if k != "indian_en_capable"})
 
-    return combined[:240], voices_by_lang, defaults
+    sanitized_by_lang = {
+        lang_tag: [{k: val for k, val in v.items() if k != "indian_en_capable"} for v in lst]
+        for lang_tag, lst in voices_by_lang.items()
+    }
+    return combined[:240], sanitized_by_lang, defaults
 
 
 async def list_cartesia_voices(
@@ -159,7 +230,7 @@ async def list_cartesia_voices(
     http_client: httpx.AsyncClient | None = None,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Fetch live Cartesia Voice Library voices for te-IN, hi-IN, and en-IN, cached in memory."""
+    """Fetch live Cartesia Voice Library voices for te-IN, hi-IN, and en-IN (Indian English only)."""
     api_key = settings.cartesia_api_key.strip()
     if not api_key:
         return {
@@ -196,18 +267,26 @@ async def list_cartesia_voices(
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=settings.voice_http_timeout_seconds)
     try:
-        responses = await asyncio.gather(
+        main_tasks = [
             client.get(CARTESIA_VOICES_URL, headers=headers, params={"limit": 100, "language": "te"}),
             client.get(CARTESIA_VOICES_URL, headers=headers, params={"limit": 100, "language": "hi"}),
-            client.get(CARTESIA_VOICES_URL, headers=headers, params={"limit": 100, "language": "en"}),
-        )
-        errors = [
-            f"HTTP {r.status_code}: {r.text[:120]}"
-            for r in responses
-            if r.status_code != 200
+            client.get(CARTESIA_VOICES_URL, headers=headers, params={"limit": 100, "language": "en-IN"}),
         ]
-        if len(errors) == 3:
-            err = f"Cartesia /voices {errors[0]}"
+        extra_tasks = [
+            client.get(f"{CARTESIA_VOICES_URL}/{vid}", headers=headers)
+            for vid in _EXTRA_INDIAN_ENGLISH_IDS
+        ]
+        all_results = await asyncio.gather(*main_tasks, *extra_tasks, return_exceptions=True)
+        main_responses = all_results[:3]
+        extra_responses = all_results[3:]
+
+        ok_main = [r for r in main_responses if isinstance(r, httpx.Response) and r.status_code == 200]
+        if not ok_main:
+            first_err = next((r for r in main_responses if isinstance(r, Exception)), None)
+            if first_err is not None:
+                raise first_err
+            first_resp = next((r for r in main_responses if isinstance(r, httpx.Response)), None)
+            err = f"Cartesia /voices HTTP {first_resp.status_code}: {first_resp.text[:120]}" if first_resp else "Cartesia /voices failed"
             logger.warning("cartesia_voices_fetch_failed", error=err)
             return {
                 "configured": True,
@@ -219,8 +298,8 @@ async def list_cartesia_voices(
             }
 
         raw_by_query: dict[str, list[dict[str, Any]]] = {}
-        for q_lang, resp in zip(("te", "hi", "en"), responses):
-            if resp.status_code != 200:
+        for q_lang, resp in zip(("te", "hi", "en-IN"), main_responses):
+            if not isinstance(resp, httpx.Response) or resp.status_code != 200:
                 continue
             payload = resp.json()
             raw_items = (
@@ -229,6 +308,15 @@ async def list_cartesia_voices(
                 else (payload if isinstance(payload, list) else [])
             )
             raw_by_query[q_lang] = raw_items
+
+        extra_items: list[dict[str, Any]] = []
+        for eresp in extra_responses:
+            if isinstance(eresp, httpx.Response) and eresp.status_code == 200:
+                obj = eresp.json()
+                if isinstance(obj, dict) and obj.get("id"):
+                    extra_items.append(obj)
+        if extra_items:
+            raw_by_query["en-in-extra"] = extra_items
 
         voices, voices_by_lang, defaults = _build_catalog_from_raw(raw_by_query)
         _VOICE_CACHE.update(
@@ -276,7 +364,7 @@ async def synthesize_cartesia_bytes(
     pace: float = 1.0,
     http_client: httpx.AsyncClient | None = None,
 ) -> tuple[str | None, int, str | None]:
-    """Call Cartesia /tts/bytes returning (base64_wav, latency_ms, error_msg)."""
+    """Call Cartesia /tts/bytes using Indian locales (en-IN/hi-IN/te-IN) + en-IN normalization."""
     t0 = time.perf_counter()
     api_key = settings.cartesia_api_key.strip()
     if not api_key:
@@ -284,7 +372,8 @@ async def synthesize_cartesia_bytes(
     if not voice_id.strip():
         return None, 0, "No Cartesia voice_id resolved"
 
-    cartesia_lang = _CARTESIA_LANG_MAP.get(lang_code, "en")
+    # Cartesia API rejects sending 'language' and 'locale' together; use 'locale' + Indian normalization.
+    cartesia_locale = _CARTESIA_LOCALE_MAP.get(lang_code, "en-IN")
     clamped_speed = max(0.6, min(1.5, float(pace or 1.0)))
     target_rate = speech_sample_rate if speech_sample_rate in (8000, 16000, 22050, 24000, 44100) else 16000
 
@@ -292,7 +381,8 @@ async def synthesize_cartesia_bytes(
         "model_id": settings.cartesia_tts_model or "sonic-3.6",
         "transcript": text[:2500],
         "voice": {"mode": "id", "id": voice_id.strip()},
-        "language": cartesia_lang,
+        "locale": cartesia_locale,
+        "normalization": "en-IN",
         "output_format": {
             "container": "wav",
             "encoding": "pcm_s16le",
@@ -315,7 +405,8 @@ async def synthesize_cartesia_bytes(
         span.set_attribute("tts.provider", "cartesia")
         span.set_attribute("tts.model", payload["model_id"])
         span.set_attribute("tts.voice_id", voice_id.strip())
-        span.set_attribute("tts.language_code", cartesia_lang)
+        span.set_attribute("tts.locale", cartesia_locale)
+        span.set_attribute("tts.normalization", "en-IN")
         span.set_attribute("tts.sample_rate", target_rate)
 
         try:

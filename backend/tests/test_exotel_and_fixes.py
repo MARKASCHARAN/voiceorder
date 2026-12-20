@@ -1340,6 +1340,8 @@ async def test_cartesia_voices_discovery_and_synthesis_fallback(test_settings):
 
     sample_voices = [
         {"id": "uuid-pierre", "name": "Pierre", "language": "fr", "gender": "male", "is_featured": True},
+        {"id": "uuid-daniel", "name": "Daniel", "description": "Clear British male", "language": "en", "gender": "masculine", "is_featured": True},
+        {"id": "uuid-aarav", "name": "Aarav", "description": "Warm adult male with Indian accent", "language": "en", "gender": "masculine", "is_featured": True},
         {"id": "uuid-charan", "name": "Charan", "description": "Clear Concierge", "language": "te", "gender": "male", "is_featured": True},
         {"id": "uuid-sindhu", "name": "Sindhu", "description": "Conversational Partner", "language": "te", "gender": "female", "is_featured": True},
         {"id": "uuid-sagar", "name": "Sagar", "description": "Helpful Friend", "language": "en", "gender": "male", "is_featured": True},
@@ -1356,6 +1358,8 @@ async def test_cartesia_voices_discovery_and_synthesis_fallback(test_settings):
             assert req.headers.get("authorization") == "Bearer test-cartesia-key"
             assert req.headers.get("cartesia-version") == "2026-08-14"
             return httpx.Response(200, json={"data": sample_voices, "has_more": False})
+        if req.url.host == "api.cartesia.ai" and req.url.path.startswith("/voices/"):
+            return httpx.Response(404, json={"error": "not found"})
         if req.url.host == "api.cartesia.ai" and req.url.path == "/tts/bytes":
             captured_tts_payloads.append(json.loads(req.content.decode("utf-8")))
             if cartesia_should_fail["flag"]:
@@ -1368,12 +1372,14 @@ async def test_cartesia_voices_discovery_and_synthesis_fallback(test_settings):
         assert catalog["configured"] is True
         ids = {v["id"] for v in catalog["voices"]}
         assert "uuid-pierre" not in ids
-        assert {"uuid-charan", "uuid-sindhu", "uuid-rohan", "uuid-sagar"}.issubset(ids)
+        assert "uuid-daniel" not in ids  # Foreign British voice excluded; only Indian English kept
+        assert {"uuid-charan", "uuid-sindhu", "uuid-rohan", "uuid-sagar", "uuid-aarav"}.issubset(ids)
         assert {v["id"] for v in catalog["voices_by_lang"]["te-IN"]} == {"uuid-charan", "uuid-sindhu"}
         assert {v["id"] for v in catalog["voices_by_lang"]["hi-IN"]} == {"uuid-rohan"}
-        assert {"uuid-sagar", "uuid-rohan"}.issubset({v["id"] for v in catalog["voices_by_lang"]["en-IN"]})
+        assert {"uuid-aarav", "uuid-sagar", "uuid-rohan"}.issubset({v["id"] for v in catalog["voices_by_lang"]["en-IN"]})
         assert catalog["recommended_defaults"]["te-IN"] == "uuid-sindhu"
         assert catalog["recommended_defaults"]["hi-IN"] == "uuid-rohan"
+        assert catalog["recommended_defaults"]["en-IN"] == "uuid-aarav"
 
         tts_ok = await synthesize_speech(
             text="నమస్కారం, మీకు ఈరోజు ఏమి పంపాలి?",
@@ -1389,7 +1395,9 @@ async def test_cartesia_voices_discovery_and_synthesis_fallback(test_settings):
         assert tts_ok.audio_base64 == expected_b64
         payload = captured_tts_payloads[-1]
         assert payload["model_id"] == "sonic-3.6"
-        assert payload["language"] == "te"
+        assert payload["locale"] == "te-IN"
+        assert payload["normalization"] == "en-IN"
+        assert "language" not in payload
         assert payload["voice"] == {"mode": "id", "id": "uuid-sindhu"}
         assert payload["output_format"] == {"container": "wav", "encoding": "pcm_s16le", "sample_rate": 16000}
         assert payload["generation_config"]["speed"] == 1.5
@@ -1434,6 +1442,8 @@ async def test_cartesia_agent_settings_api_and_backchannel_cache(db_pool, test_s
     def handler(req: httpx.Request) -> httpx.Response:
         if req.url.path == "/voices":
             return httpx.Response(200, json={"data": voices_data})
+        if req.url.path.startswith("/voices/"):
+            return httpx.Response(404, json={"error": "not found"})
         if req.url.path == "/tts/bytes":
             body = json.loads(req.content.decode("utf-8"))
             assert body["voice"]["id"] == "uuid-charan"
