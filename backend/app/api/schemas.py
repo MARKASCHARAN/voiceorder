@@ -41,7 +41,7 @@ class AgentSettingsUpdateRequest(BaseModel):
     default_language: str | None = Field(default=None, max_length=20)
     language_mode: str | None = Field(default=None, max_length=20)
     enabled_languages: list[str] | None = Field(default=None, max_length=6)
-    tts_provider: str | None = Field(default=None, pattern=r"^(auto|cartesia|sarvam)$")
+    tts_provider: str | None = Field(default=None, pattern=r"^(auto|cartesia)$")
     tts_speaker: str | None = Field(default=None, max_length=80)
     language_voices: dict[str, str] | None = None
     cartesia_voices: dict[str, str] | None = None
@@ -57,7 +57,7 @@ class RetailerLanguageUpdateRequest(BaseModel):
 
 class VoicePreviewRequest(BaseModel):
     language_code: str = Field(default="hi-IN", pattern=r"^(auto|te-IN|hi-IN|en-IN)$")
-    tts_provider: str | None = Field(default=None, pattern=r"^(auto|cartesia|sarvam)$")
+    tts_provider: str | None = Field(default=None, pattern=r"^(auto|cartesia)$")
     tts_speaker: str | None = Field(default=None, max_length=80)
     cartesia_voice_id: str | None = Field(default=None, max_length=120)
     tts_pace: float = Field(default=1.0, ge=0.5, le=2.0)

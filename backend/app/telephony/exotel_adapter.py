@@ -755,7 +755,7 @@ class _ExotelLiveRunner:
         tts_provider: str | None = None,
         cartesia_voice_id: str | None = None,
     ) -> int:
-        """Synthesize reply via configured TTS (Cartesia Sonic / Sarvam fallback) and stream Exotel PCM frames."""
+        """Synthesize reply via Cartesia Sonic TTS and stream Exotel PCM frames."""
         settings: Settings = self.app.state.settings
         tts = await synthesize_speech(
             text=text,

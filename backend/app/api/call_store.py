@@ -63,7 +63,7 @@ DEFAULT_AGENT_SETTINGS = {
     "default_language": "auto",
     "language_mode": "auto_mirror",
     "enabled_languages": ["te-IN", "hi-IN", "en-IN"],
-    "tts_provider": "auto",
+    "tts_provider": "cartesia",
     "tts_speaker": "shubh_enhi_ads",
     "language_voices": dict(DEFAULT_LANGUAGE_VOICES),
     "cartesia_voices": {},
@@ -162,9 +162,7 @@ async def get_agent_settings(pool: Any) -> dict[str, Any]:
                 else "auto"
             )
             speaker = row["tts_speaker"] if row["tts_speaker"] in ALLOWED_VOICE_IDS else "shubh_enhi_ads"
-            provider_val = str(row.get("tts_provider") or "auto").strip().lower()
-            if provider_val not in ("auto", "cartesia", "sarvam"):
-                provider_val = "auto"
+            provider_val = "cartesia"
             return {
                 "default_language": def_lang,
                 "language_mode": row["language_mode"] or "auto_mirror",
@@ -249,11 +247,7 @@ async def update_agent_settings(
     if candidate_speaker not in ALLOWED_VOICE_IDS:
         candidate_speaker = "shubh_enhi_ads"
 
-    candidate_provider = (
-        tts_provider if tts_provider is not None else current.get("tts_provider", "auto")
-    ).strip().lower()
-    if candidate_provider not in ("auto", "cartesia", "sarvam"):
-        candidate_provider = "auto"
+    candidate_provider = "cartesia"
 
     merged = {
         "default_language": candidate_def,

@@ -158,7 +158,7 @@ SCHEMA_STATEMENTS: list[str] = [
             CHECK (language_mode IN ('auto_mirror', 'fixed')),
         enabled_languages JSONB NOT NULL DEFAULT '["te-IN", "hi-IN", "en-IN"]'::jsonb,
         tts_speaker TEXT NOT NULL DEFAULT 'shubh_enhi_ads',
-        tts_provider TEXT NOT NULL DEFAULT 'auto',
+        tts_provider TEXT NOT NULL DEFAULT 'cartesia',
         language_voices JSONB NOT NULL DEFAULT '{"te-IN": "kavitha_te_conversation", "hi-IN": "shubh_enhi_ads", "en-IN": "ishita_en_customer"}'::jsonb,
         cartesia_voices JSONB NOT NULL DEFAULT '{}'::jsonb,
         custom_greetings JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -182,11 +182,16 @@ SCHEMA_STATEMENTS: list[str] = [
     """,
     """
     ALTER TABLE agent_settings
-        ADD COLUMN IF NOT EXISTS tts_provider TEXT NOT NULL DEFAULT 'auto'
+        ADD COLUMN IF NOT EXISTS tts_provider TEXT NOT NULL DEFAULT 'cartesia'
     """,
     """
     ALTER TABLE agent_settings
         ADD COLUMN IF NOT EXISTS cartesia_voices JSONB NOT NULL DEFAULT '{}'::jsonb
+    """,
+    """
+    UPDATE agent_settings
+    SET tts_provider = 'cartesia', updated_at = NOW()
+    WHERE id = 1 AND tts_provider IN ('auto', 'sarvam')
     """,
     """
     INSERT INTO agent_settings (id, default_language, language_mode, enabled_languages, tts_speaker, language_voices, custom_greetings, tts_pace, voice_notes, custom_greeting)
