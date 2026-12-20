@@ -1501,3 +1501,39 @@ async def test_cartesia_agent_settings_api_and_backchannel_cache(db_pool, test_s
             )
         clear_cartesia_voice_cache()
         clear_backchannel_cache()
+
+
+
+@pytest.mark.asyncio
+async def test_sarvam_stt_strips_codec_parameters_from_browser_mime(test_settings):
+    from app.voice.stt import normalize_audio_mime, transcribe_audio
+
+    assert normalize_audio_mime("audio/webm;codecs=opus", "voice.webm") == ("audio/webm", "voice.webm")
+    assert normalize_audio_mime("video/webm;codecs=opus", "voice.webm") == ("audio/webm", "voice.webm")
+    assert normalize_audio_mime("audio/mp4;codecs=mp4a.40.2", "voice.mp4") == ("audio/mp4", "voice.mp4")
+    assert normalize_audio_mime("audio/ogg;codecs=opus", "clip.ogg") == ("audio/ogg", "clip.ogg")
+
+    seen_content_types: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body_bytes = req.content
+        assert b"audio/webm;codecs=opus" not in body_bytes
+        assert b"Content-Type: audio/webm\r\n" in body_bytes
+        seen_content_types.append("audio/webm")
+        return httpx.Response(200, json={"transcript": "2 Surf Excel 1kg", "language_code": "hi-IN"})
+
+    stt_settings = test_settings.model_copy(update={"sarvam_api_key": "test-sarvam-key"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+        res = await transcribe_audio(
+            audio_bytes=b"\x1aE\xdf\xa3" + b"\x01" * 300,
+            filename="voice.webm",
+            content_type="audio/webm;codecs=opus",
+            keyterms=["Surf Excel"],
+            settings=stt_settings,
+            call_id="stt-mime-1",
+            language_hint="hi-IN",
+            http_client=mock_client,
+        )
+    assert res.ok is True
+    assert res.transcript == "2 Surf Excel 1kg"
+    assert seen_content_types == ["audio/webm"]

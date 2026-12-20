@@ -67,7 +67,13 @@ const SAMPLE_LINES = [
 ];
 
 function getSupportedMimeType(): string {
-  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+  const candidates = [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/mp4",
+    "audio/ogg;codecs=opus",
+    "audio/ogg",
+  ];
   for (const type of candidates) {
     if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(type)) {
       return type;
@@ -348,8 +354,13 @@ export function CallerView({
         setRecordSeconds(0);
 
         const actualType = recorder.mimeType || mimeType || "audio/webm";
-        const ext = actualType.includes("mp4") ? "mp4" : "webm";
-        const blob = new Blob(chunksRef.current, { type: actualType });
+        const baseMime = actualType.split(";")[0].trim().toLowerCase() || "audio/webm";
+        const ext = baseMime.includes("mp4")
+          ? "mp4"
+          : baseMime.includes("ogg")
+            ? "ogg"
+            : "webm";
+        const blob = new Blob(chunksRef.current, { type: baseMime });
         if (blob.size < 200) {
           setPhase("Idle");
           setErrorMsg("Recording was too short. Hold or speak for at least 1 second.");

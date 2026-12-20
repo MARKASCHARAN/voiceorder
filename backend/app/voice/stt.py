@@ -20,6 +20,27 @@ tracer = get_tracer("voiceorder.stt")
 SARVAM_STT_URL = "https://api.sarvam.ai/speech-to-text"
 
 
+def normalize_audio_mime(content_type: str | None, filename: str | None = None) -> tuple[str, str]:
+    """Strip codec parameters (e.g. audio/webm;codecs=opus -> audio/webm) for Sarvam STT."""
+    raw = (content_type or "").split(";")[0].strip().lower()
+    ext = (filename or "").rsplit(".", 1)[-1].lower() if filename and "." in filename else ""
+    if raw in ("video/webm", "audio/webm") or (not raw and ext == "webm"):
+        clean_name = filename if (filename and filename.lower().endswith(".webm")) else "recording.webm"
+        return "audio/webm", clean_name
+    if raw in ("audio/mp4", "video/mp4", "audio/x-m4a", "audio/m4a") or (not raw and ext in ("mp4", "m4a")):
+        clean_name = filename if (filename and filename.lower().endswith((".mp4", ".m4a"))) else "recording.mp4"
+        return "audio/mp4", clean_name
+    if raw in ("audio/ogg", "audio/opus") or (not raw and ext in ("ogg", "opus")):
+        clean_name = filename if (filename and filename.lower().endswith((".ogg", ".opus"))) else "recording.ogg"
+        return "audio/ogg", clean_name
+    if raw in ("audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave") or (not raw and ext == "wav"):
+        clean_name = filename if (filename and filename.lower().endswith(".wav")) else "recording.wav"
+        return "audio/wav", clean_name
+    if raw in ("audio/mpeg", "audio/mp3", "audio/mpeg3", "audio/x-mpeg-3", "audio/x-mp3"):
+        return "audio/mpeg", filename or "recording.mp3"
+    return raw or "audio/webm", filename or "recording.webm"
+
+
 @dataclass
 class STTResult:
     ok: bool
@@ -81,6 +102,9 @@ async def transcribe_audio(
         }
         headers = {"api-subscription-key": api_key}
 
+        normalized_mime, clean_filename = normalize_audio_mime(content_type, filename)
+        span.set_attribute("stt.content_type", normalized_mime)
+
         owns_client = http_client is None
         client = http_client or httpx.AsyncClient(timeout=settings.voice_http_timeout_seconds)
         last_err = "Speech recognition failed"
@@ -89,7 +113,7 @@ async def transcribe_audio(
         try:
             for attempt in range(1, len(retry_delays) + 2):
                 try:
-                    files = {"file": (filename or "recording.webm", audio_bytes, content_type or "audio/webm")}
+                    files = {"file": (clean_filename, audio_bytes, normalized_mime)}
                     resp = await client.post(SARVAM_STT_URL, headers=headers, data=form_data, files=files)
 
                     if resp.status_code == 200:
