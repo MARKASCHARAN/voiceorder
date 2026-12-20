@@ -476,52 +476,108 @@ export function AgentVoiceSettingsCard() {
           })}
         </div>
 
-        {/* Agent Voice Notes */}
-        <div>
-          <label className="block text-[11px] font-medium text-[#57534E]">
-            Agent Voice Notes & Desk Instructions (Applied across all calls)
-          </label>
-          <textarea
-            rows={2}
-            value={settings.voice_notes}
-            onChange={(e) => setSettings({ ...settings, voice_notes: e.target.value })}
-            placeholder="e.g., Speak warmly like a local mandi desk. Mention same-day afternoon dispatch for orders before 2 PM."
-            className="mt-1 w-full rounded-xl border border-[#EAE5DD] bg-white px-3 py-2 text-xs text-[#111111] placeholder:text-stone-400 focus:border-[#EA580C] focus:outline-none"
-          />
+        {/* Agent Voice Notes & After-Hours Mode */}
+        <div className="grid gap-3 md:grid-cols-12">
+          <div className="md:col-span-8">
+            <label className="block text-[11px] font-medium text-[#57534E]">
+              Agent Voice Notes & Desk Instructions (Applied across all calls)
+            </label>
+            <textarea
+              rows={2}
+              value={settings.voice_notes}
+              onChange={(e) => setSettings({ ...settings, voice_notes: e.target.value })}
+              placeholder="e.g., Speak concisely like a pharma supply desk. Mention same-day afternoon dispatch for confirmed orders before 2 PM."
+              className="mt-1 w-full rounded-xl border border-[#EAE5DD] bg-white px-3 py-2 text-xs text-[#111111] placeholder:text-stone-400 focus:border-[#EA580C] focus:outline-none"
+            />
+          </div>
+          <div className="vo-subcard flex flex-col justify-between p-3.5 md:col-span-4">
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#111111]">
+                  After-Hours Mode
+                </span>
+                <label className="relative inline-flex cursor-pointer items-center">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.after_hours_mode)}
+                    onChange={(e) =>
+                      setSettings({ ...settings, after_hours_mode: e.target.checked })
+                    }
+                    className="h-4 w-4 rounded accent-[#EA580C]"
+                  />
+                </label>
+              </div>
+              <p className="mt-1 text-[11px] text-[#57534E]">
+                Pharmacist desk offline: AI continues OTC/Schedule K orders and queues Rx or Form 20B/21B checks for morning review.
+              </p>
+            </div>
+            <span
+              className={`mt-2 inline-block w-fit rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                settings.after_hours_mode
+                  ? "border-amber-200 bg-amber-50 text-amber-800"
+                  : "border-emerald-200 bg-emerald-50 text-emerald-700"
+              }`}
+            >
+              {settings.after_hours_mode ? "Desk After-Hours Active" : "Live Pharmacist Hours"}
+            </span>
+          </div>
         </div>
 
-        {/* Retailer Default Languages */}
+        {/* Chemist Default Languages & Form 20B/21B License Directory */}
         {retailers.length > 0 && (
           <div className="vo-subcard p-4 space-y-2.5">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-[#111111]">
               <Store className="h-3.5 w-3.5 text-[#EA580C]" />
-              Retailer Default Languages (Saved Immediately)
+              Chemist Default Languages & Form 20B/21B Licenses (Saved Immediately)
             </div>
             <div className="grid gap-2.5 md:grid-cols-3">
-              {retailers.map((r) => (
-                <div
-                  key={r.id}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-[#EAE5DD] bg-white px-3 py-2 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate font-semibold text-[#111111]">{r.shop_name}</div>
-                    <div className="text-[11px] text-[#57534E]">{r.phone}</div>
-                  </div>
-                  <select
-                    value={
-                      r.preferred_lang === "te-IN" || r.preferred_lang === "en-IN"
-                        ? r.preferred_lang
-                        : "hi-IN"
-                    }
-                    onChange={(e) => handleRetailerLangChange(r.id, e.target.value)}
-                    className="rounded-lg border border-[#EAE5DD] bg-[#FAF8F5] px-2 py-1 text-[11px] font-medium text-[#111111] focus:border-[#EA580C] focus:outline-none"
+              {retailers.map((r) => {
+                const licStatus = r.drug_license_status || "VERIFIED";
+                const licBadge =
+                  licStatus === "VERIFIED"
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                    : licStatus === "EXPIRED"
+                    ? "border-rose-200 bg-rose-50 text-rose-800"
+                    : "border-amber-200 bg-amber-50 text-amber-800";
+                return (
+                  <div
+                    key={r.id}
+                    className="flex flex-col justify-between gap-2 rounded-xl border border-[#EAE5DD] bg-white px-3 py-2.5 text-xs"
                   >
-                    <option value="te-IN">Telugu (te-IN)</option>
-                    <option value="hi-IN">Hindi (hi-IN)</option>
-                    <option value="en-IN">English (en-IN)</option>
-                  </select>
-                </div>
-              ))}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-[#111111]">{r.shop_name}</div>
+                        <div className="text-[11px] text-[#57534E]">
+                          {r.contact_name ? `${r.contact_name} · ` : ""}
+                          {r.phone}
+                        </div>
+                      </div>
+                      <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${licBadge}`}>
+                        {licStatus === "VERIFIED" ? "Verified" : licStatus === "EXPIRED" ? "Expired" : "Pending"}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 border-t border-[#FAF8F5] pt-2">
+                      <span className="truncate font-mono text-[10px] text-[#57534E]">
+                        DL: {r.drug_license_no || "Unregistered"}
+                      </span>
+                      <select
+                        value={
+                          r.preferred_lang === "te-IN" || r.preferred_lang === "en-IN"
+                            ? r.preferred_lang
+                            : "hi-IN"
+                        }
+                        onChange={(e) => handleRetailerLangChange(r.id, e.target.value)}
+                        className="rounded-lg border border-[#EAE5DD] bg-[#FAF8F5] px-2 py-1 text-[11px] font-medium text-[#111111] focus:border-[#EA580C] focus:outline-none"
+                      >
+                        <option value="te-IN">Telugu (te-IN)</option>
+                        <option value="hi-IN">Hindi (hi-IN)</option>
+                        <option value="en-IN">English (en-IN)</option>
+                      </select>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

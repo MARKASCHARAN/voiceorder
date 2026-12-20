@@ -1,53 +1,82 @@
-import type { DraftItem } from "../types/voiceorder";
-
-/** Mask middle digits of a phone number while keeping country prefix and last 4 digits readable. */
 export function maskPhoneNumber(phone: string | null | undefined): string {
-  const raw = (phone || "").trim();
-  if (!raw) return "";
-  if (raw.length <= 6) return raw;
-  const prefix = raw.startsWith("+") ? raw.slice(0, 3) : raw.slice(0, 2);
-  return `${prefix} •••••• ${raw.slice(-4)}`;
+  if (!phone) return "";
+  const cleaned = phone.trim();
+  if (cleaned.length <= 6) return cleaned;
+  const digits = cleaned.replace(/\D/g, "");
+  if (digits.length >= 10) {
+    const prefix = cleaned.startsWith("+") ? `+${digits.slice(0, digits.length - 10)} ` : "";
+    const last4 = digits.slice(-4);
+    return `${prefix}•••••• ${last4}`;
+  }
+  return `${cleaned.slice(0, 3)}•••${cleaned.slice(-4)}`;
 }
 
-/** Build a clean itemized order receipt string for WhatsApp or SMS sharing. */
 export function formatOrderReceiptText(params: {
   orderId: number;
   shopName?: string | null;
-  items: DraftItem[];
+  drugLicenseNo?: string | null;
+  items: Array<{
+    product_label: string;
+    quantity: number;
+    count_unit?: string;
+    unit_price_inr: string;
+    line_total_inr: string;
+  }>;
   totalInr: string;
   confirmedAt?: string | null;
 }): string {
-  const lines = [
-    `VoiceOrder Wholesale Receipt #${params.orderId}`,
-    params.shopName ? `Retailer: ${params.shopName}` : null,
-    "---",
-    ...params.items.map(
-      (it) => `- ${it.product_label} × ${it.quantity} @ ${it.unit_price_inr} = ${it.line_total_inr}`
-    ),
-    "---",
-    `Total: ${params.totalInr}`,
-    params.confirmedAt
-      ? `Confirmed: ${new Date(params.confirmedAt).toLocaleString()}`
-      : "Status: Confirmed",
-  ].filter(Boolean);
-  return lines.join("\n");
+  const { orderId, shopName, drugLicenseNo, items, totalInr, confirmedAt } = params;
+  const shop = shopName?.trim() || "Walk-in Chemist";
+  const dlPart = drugLicenseNo?.trim() ? ` (DL: ${drugLicenseNo.trim()})` : "";
+  const dateStr = confirmedAt
+    ? new Date(confirmedAt).toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        dateStyle: "medium",
+        timeStyle: "short",
+      })
+    : new Date().toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        dateStyle: "medium",
+        timeStyle: "short",
+      });
+
+  const lines = items.map(
+    (it) =>
+      `• ${it.quantity} × ${it.product_label}${it.count_unit ? ` (${it.count_unit})` : ""} @ ${it.unit_price_inr} = ${it.line_total_inr}`
+  );
+
+  return [
+    "VoiceOrder Pharma — Order Confirmed ✅",
+    `Order #${orderId} | ${shop}${dlPart}`,
+    `Date: ${dateStr} IST`,
+    "",
+    ...lines,
+    "",
+    `Total (PTR incl. 5% GST): ${totalInr}`,
+    "Est. Dispatch: Same-day afternoon van",
+    "Note: Prescription-only items excluded & queued for pharmacist verification.",
+  ].join("\n");
 }
 
-/** Generate a 1-tap wa.me receipt link prefilled with the authoritative confirmed order. */
 export function buildWhatsAppReceiptUrl(params: {
   phone?: string | null;
   orderId: number;
   shopName?: string | null;
-  items: DraftItem[];
+  drugLicenseNo?: string | null;
+  items: Array<{
+    product_label: string;
+    quantity: number;
+    count_unit?: string;
+    unit_price_inr: string;
+    line_total_inr: string;
+  }>;
   totalInr: string;
   confirmedAt?: string | null;
 }): string {
   const digits = (params.phone || "").replace(/\D/g, "");
-  const normalizedPhone =
-    digits.length === 10 ? `91${digits}` : digits.length >= 11 ? digits : "";
-  const text = encodeURIComponent(formatOrderReceiptText(params));
-  return normalizedPhone
-    ? `https://wa.me/${normalizedPhone}?text=${text}`
-    : `https://wa.me/?text=${text}`;
+  const text = formatOrderReceiptText(params);
+  if (digits.length >= 10) {
+    return `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
+  }
+  return `https://wa.me/?text=${encodeURIComponent(text)}`;
 }
-

@@ -9,19 +9,23 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  Eye,
+  EyeOff,
   ExternalLink,
+  FileText,
   ListTree,
-  MessageCircle,
   Phone,
   PhoneForwarded,
   PhoneMissed,
   RefreshCw,
   RotateCcw,
+  ShieldAlert,
   SlidersHorizontal,
+  TrendingUp,
   Volume2,
   Wrench,
 } from "lucide-react";
-import { buildWhatsAppReceiptUrl } from "../utils/receipt";
+import { maskPhoneNumber } from "../utils/receipt";
 import {
   acceptHandoff,
   archiveOpenDrafts,
@@ -44,6 +48,7 @@ import type {
 import { AgentVoiceSettingsCard } from "./AgentVoiceSettingsCard";
 import { SimulationBar } from "./SimulationBar";
 import { TraceDrawer } from "./TraceDrawer";
+import { WhatsAppSlipModal } from "./WhatsAppSlipModal";
 
 type DashboardSubTab = "operations" | "voice" | "system";
 
@@ -91,15 +96,43 @@ function statusBadgeClass(status: string): string {
   }
 }
 
+function escalationCategoryTag(reason: string | null | undefined): { label: string; cls: string } {
+  const r = (reason || "").toLowerCase();
+  if (r.includes("schedule_h1") || r.includes("h1")) {
+    return { label: "Rx / Schedule H1", cls: "border-rose-200 bg-rose-50 text-rose-800" };
+  }
+  if (r.includes("schedule_h") || r.includes("rx") || r.includes("prescription")) {
+    return { label: "Rx / Schedule H", cls: "border-rose-200 bg-rose-50 text-rose-800" };
+  }
+  if (r.includes("license") || r.includes("syrup") || r.includes("20b") || r.includes("477")) {
+    return { label: "2026 Syrup License", cls: "border-amber-200 bg-amber-50 text-amber-800" };
+  }
+  if (r.includes("dosage") || r.includes("medical")) {
+    return { label: "Dosage Query", cls: "border-amber-200 bg-amber-50 text-amber-800" };
+  }
+  if (r.includes("discount") || r.includes("price") || r.includes("credit")) {
+    return { label: "Discount / Credit", cls: "border-[#FED7AA] bg-[#FFF4EC] text-[#C2410C]" };
+  }
+  if (r.includes("dtmf")) {
+    return { label: "DTMF 0", cls: "border-[#EAE5DD] bg-white text-[#111111]" };
+  }
+  return { label: "Pharmacist Review", cls: "border-amber-200 bg-amber-50 text-amber-800" };
+}
+
 export function DashboardView({
+  inspectorMode = false,
   activeCallId,
   onSelectCall,
+  onOpenCall,
   onAttentionCountChange,
 }: {
+  inspectorMode?: boolean;
   activeCallId?: string | null;
   onSelectCall?: (callId: string) => void;
+  onOpenCall?: (callId: string) => void;
   onAttentionCountChange?: (count: number) => void;
 }) {
+  const openCall = onOpenCall ?? onSelectCall;
   const [subTab, setSubTab] = useState<DashboardSubTab>("operations");
   const [data, setData] = useState<DashboardOverview | null>(null);
   const [telephony, setTelephony] = useState<TelephonyStatus | null>(null);
@@ -116,7 +149,9 @@ export function DashboardView({
   const [expandedHandoffs, setExpandedHandoffs] = useState<Record<string, boolean>>({});
   const [expandedOrders, setExpandedOrders] = useState<Record<number, boolean>>({});
   const [hideTestOrders, setHideTestOrders] = useState<boolean>(true);
+  const [maskPhones, setMaskPhones] = useState<boolean>(true);
   const [archiveResult, setArchiveResult] = useState<string | null>(null);
+  const [slipOrder, setSlipOrder] = useState<DashboardOverview["confirmed_orders"][number] | null>(null);
 
   async function refresh() {
     try {
@@ -205,7 +240,7 @@ export function DashboardView({
       setInspectedCallTitle(`Call ${callId.slice(0, 8)} · ${shopName}`);
       setDrawerOpen(true);
     } catch {
-      onSelectCall?.(callId);
+      openCall?.(callId);
     }
   }
 
@@ -246,37 +281,40 @@ export function DashboardView({
 
   const kpiCards = [
     {
-      label: "Today's Calls (IST)",
-      value: data.kpis.todays_calls,
-      accent: "border-t-[#111111]",
-      valueClass: "text-[#111111]",
+      label: "Today's Order Value (IST)",
+      value: data.kpis.today_order_value_inr || "₹0",
+      accent: "border-t-emerald-600",
+      valueClass: "text-emerald-700 tabular-nums",
     },
     {
       label: "Confirmed Orders (IST)",
       value: data.kpis.confirmed_orders,
-      accent: "border-t-emerald-600",
-      valueClass: "text-emerald-700",
+      accent: "border-t-[#111111]",
+      valueClass: "text-[#111111] tabular-nums",
     },
     {
-      label: "Needs Review",
+      label: "Pharmacist Queue",
       value: data.kpis.needs_attention,
       accent: "border-t-[#EA580C]",
-      valueClass: "text-[#EA580C]",
+      valueClass: "text-[#EA580C] tabular-nums",
+      dot: data.kpis.needs_attention > 0,
     },
     {
       label: "Pending Callbacks",
       value: data.kpis.pending_callbacks,
       accent: "border-t-stone-400",
-      valueClass: "text-[#111111]",
+      valueClass: "text-[#111111] tabular-nums",
     },
   ];
 
   const diagnosticCallId = activeCallId || data.live_calls[0]?.call_id || null;
-  const hiddenTestCount = data.confirmed_orders.filter((o) =>
-    isTestOrSeedOrder(o.idempotency_key)
+  const hiddenTestCount = data.confirmed_orders.filter(
+    (o) => Boolean(o.is_legacy) || isTestOrSeedOrder(o.idempotency_key)
   ).length;
   const visibleOrders = hideTestOrders
-    ? data.confirmed_orders.filter((o) => !isTestOrSeedOrder(o.idempotency_key))
+    ? data.confirmed_orders.filter(
+        (o) => !o.is_legacy && !isTestOrSeedOrder(o.idempotency_key)
+      )
     : data.confirmed_orders;
 
   const filteredErrors =
@@ -295,36 +333,50 @@ export function DashboardView({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold tracking-tight text-[#111111]">
-            Wholesaler Operations Center
+            Pharmacist & Operations Desk
           </h2>
           <p className="text-xs text-[#57534E]">
-            Live IST metrics · Auto-refreshes every 2s · Telugu, Hindi / Hinglish & English
+            Live IST chemist order oversight, Schedule H/H1 review queue & missed demand tracking
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => {
-              setInspectedCallEvents(null);
-              setInspectedCallTitle(undefined);
-              setDrawerOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[#EAE5DD] bg-white px-3 py-1.5 text-xs font-semibold text-[#111111] transition hover:border-[#D6CFC4]"
+            onClick={() => setMaskPhones((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#EAE5DD] bg-white px-3 py-1.5 text-xs font-medium text-[#57534E] transition hover:text-[#111111]"
+            title="Mask or reveal chemist phone numbers"
           >
-            <ListTree className="h-3.5 w-3.5 text-[#EA580C]" />
-            Trace & Error Drawer
+            {maskPhones ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            {maskPhones ? "Reveal Phones" : "Mask Phones"}
           </button>
 
-          <a
-            href={data.phoenix_url}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#111111] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-stone-800"
-          >
-            Open Phoenix Traces
-            <ExternalLink className="h-3.5 w-3.5" />
-          </a>
+          {inspectorMode && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setInspectedCallEvents(null);
+                  setInspectedCallTitle(undefined);
+                  setDrawerOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#EAE5DD] bg-white px-3 py-1.5 text-xs font-semibold text-[#111111] transition hover:border-[#D6CFC4]"
+              >
+                <ListTree className="h-3.5 w-3.5 text-[#EA580C]" />
+                Trace & Error Drawer
+              </button>
+
+              <a
+                href={data.phoenix_url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#111111] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-stone-800"
+              >
+                Open Phoenix Traces
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </>
+          )}
 
           <button
             type="button"
@@ -341,7 +393,10 @@ export function DashboardView({
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         {kpiCards.map((k) => (
           <div key={k.label} className={`vo-card border-t-2 ${k.accent} p-4`}>
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#57534E]">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#57534E]">
+              {"dot" in k && k.dot && (
+                <span className="h-1.5 w-1.5 rounded-full bg-[#EA580C] animate-pulse" />
+              )}
               {k.label}
             </div>
             <div className={`mt-1.5 text-2xl font-bold ${k.valueClass}`}>{k.value}</div>
@@ -353,8 +408,8 @@ export function DashboardView({
       <div className="flex flex-wrap items-center gap-2 border-b border-[#EAE5DD] pb-3">
         {[
           { id: "operations" as const, label: "Operations", icon: PhoneForwarded },
-          { id: "voice" as const, label: "Language & Voice Center", icon: Volume2 },
-          { id: "system" as const, label: "System & Setup", icon: SlidersHorizontal },
+          { id: "voice" as const, label: "Voice & Languages", icon: Volume2 },
+          { id: "system" as const, label: "System & Developer", icon: SlidersHorizontal },
         ].map(({ id, label, icon: Icon }) => {
           const active = subTab === id;
           return (
@@ -388,13 +443,13 @@ export function DashboardView({
       {subTab === "operations" && (
         <div className="space-y-5">
           <div className="grid gap-4 lg:grid-cols-12">
-            {/* Human Review Queue */}
+            {/* Pharmacist Review Queue */}
             <div className="vo-card p-4 sm:p-5 lg:col-span-7">
               <div className="mb-3 flex items-center justify-between">
                 <div className="flex items-center gap-2">
-                  <PhoneForwarded className="h-4 w-4 text-[#EA580C]" />
+                  <ShieldAlert className="h-4 w-4 text-[#EA580C]" />
                   <h3 className="text-sm font-semibold text-[#111111]">
-                    Human Review Queue
+                    Pharmacist Review Queue
                   </h3>
                 </div>
                 <span className="text-xs font-medium text-[#57534E]">
@@ -405,7 +460,7 @@ export function DashboardView({
               <div className="space-y-3">
                 {data.handoff_queue.length === 0 && (
                   <p className="py-8 text-center text-xs text-[#57534E]">
-                    No escalations waiting right now.
+                    No Rx or license escalations waiting right now.
                   </p>
                 )}
 
@@ -418,6 +473,12 @@ export function DashboardView({
                   const isConnected = h.status === "human_connected";
                   const isMissed = h.status === "no_answer" || h.status === "unanswered";
                   const isExpanded = Boolean(expandedHandoffs[h.call_id]);
+                  const escTag = escalationCategoryTag(h.handoff_reason);
+                  const dlNo = h.drug_license_no || String(summary.drug_license_no || "");
+                  const dlStatus = h.drug_license_status || String(summary.drug_license_status || "");
+                  const phoneDisplay = maskPhones
+                    ? maskPhoneNumber(h.retailer_phone)
+                    : h.retailer_phone;
                   const headline =
                     escalations.length > 0
                       ? `${String(escalations[0].reason || h.handoff_reason || "Escalated")}: ${String(
@@ -430,21 +491,35 @@ export function DashboardView({
                   return (
                     <div key={h.call_id} className="vo-subcard p-3.5 text-xs space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-semibold text-[#111111]">
                             {h.shop_name}
                           </span>
-                          <span className="ml-2 text-[#57534E]">
-                            {h.retailer_phone || "Walk-in"}
+                          <span className="tabular-nums text-[#57534E]">
+                            {phoneDisplay || "Walk-in"}
                           </span>
+                          {dlNo && (
+                            <span
+                              className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                                dlStatus === "EXPIRED"
+                                  ? "border-rose-200 bg-rose-50 text-rose-800"
+                                  : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                              }`}
+                            >
+                              DL {dlNo}
+                            </span>
+                          )}
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${escTag.cls}`}>
+                            {escTag.label}
+                          </span>
                           <span
                             className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold uppercase ${statusBadgeClass(
                               h.status
                             )}`}
                           >
-                            {h.status}
+                            {h.status === "human_connected" ? "PHARMACIST CONNECTED" : h.status}
                           </span>
                           <button
                             type="button"
@@ -564,7 +639,7 @@ export function DashboardView({
 
                         <button
                           type="button"
-                          onClick={() => onSelectCall?.(h.call_id)}
+                          onClick={() => openCall?.(h.call_id)}
                           className="ml-auto text-[11px] font-semibold text-[#C2410C] hover:underline"
                         >
                           Open Call →
@@ -639,10 +714,10 @@ export function DashboardView({
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-semibold text-[#111111]">
-                  Confirmed Wholesale Orders
+                  Confirmed Chemist Orders
                 </h3>
                 <p className="text-[11px] text-[#57534E]">
-                  Verified totals with atomic PostgreSQL stock locks and server idempotency
+                  Verified PTR totals with atomic PostgreSQL stock locks and server idempotency
                 </p>
               </div>
 
@@ -654,7 +729,7 @@ export function DashboardView({
                     onChange={(e) => setHideTestOrders(e.target.checked)}
                     className="h-3.5 w-3.5 rounded accent-[#EA580C]"
                   />
-                  Hide test/seed orders ({hiddenTestCount})
+                  Archive / Hide Legacy Kirana Data ({hiddenTestCount})
                 </label>
               )}
             </div>
@@ -664,11 +739,11 @@ export function DashboardView({
                 <thead className="border-b border-[#EAE5DD] text-[11px] uppercase tracking-wider text-[#57534E]">
                   <tr>
                     <th className="py-2 pr-3">Order</th>
-                    <th className="py-2 pr-3">Retailer</th>
+                    <th className="py-2 pr-3">Chemist</th>
                     <th className="py-2 pr-3">Items</th>
-                    <th className="py-2 pr-3">Total (INR)</th>
+                    <th className="py-2 pr-3">PTR Total (₹)</th>
                     <th className="py-2 pr-3">Confirmed (IST)</th>
-                    <th className="py-2 pr-3">Receipt</th>
+                    <th className="py-2 pr-3">WhatsApp Slip</th>
                     <th className="py-2 text-right">Details</th>
                   </tr>
                 </thead>
@@ -683,7 +758,9 @@ export function DashboardView({
                           </td>
                           <td className="py-2.5 pr-3">
                             <div className="font-semibold">{ord.shop_name}</div>
-                            <div className="text-[11px] text-[#57534E]">{ord.retailer_phone}</div>
+                            <div className="text-[11px] tabular-nums text-[#57534E]">
+                              {maskPhones ? maskPhoneNumber(ord.retailer_phone) : ord.retailer_phone}
+                            </div>
                           </td>
                           <td className="py-2.5 pr-3 text-[#57534E]">
                             {ord.items
@@ -693,27 +770,19 @@ export function DashboardView({
                               )
                               .join(" · ")}
                           </td>
-                          <td className="py-2.5 pr-3 font-bold text-[#111111]">{ord.total_inr}</td>
+                          <td className="py-2.5 pr-3 font-bold tabular-nums text-[#111111]">{ord.total_inr}</td>
                           <td className="py-2.5 pr-3 text-[#57534E]">
                             {formatIstDateTime(ord.confirmed_at)}
                           </td>
                           <td className="py-2.5 pr-3">
-                            <a
-                              href={buildWhatsAppReceiptUrl({
-                                phone: ord.retailer_phone,
-                                orderId: ord.id,
-                                shopName: ord.shop_name,
-                                items: ord.items,
-                                totalInr: ord.total_inr,
-                                confirmedAt: ord.confirmed_at,
-                              })}
-                              target="_blank"
-                              rel="noopener noreferrer"
+                            <button
+                              type="button"
+                              onClick={() => setSlipOrder(ord)}
                               className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100"
                             >
-                              <MessageCircle className="h-3 w-3" />
-                              WhatsApp
-                            </a>
+                              <FileText className="h-3 w-3" />
+                              WhatsApp Slip
+                            </button>
                           </td>
                           <td className="py-2.5 text-right">
                             <button
@@ -734,10 +803,14 @@ export function DashboardView({
                           <tr key={`${ord.id}-meta`} className="bg-[#FAF8F5]">
                             <td colSpan={7} className="px-3 py-2 font-mono text-[11px] text-[#57534E]">
                               <span className="mr-4">Call: {ord.call_id}</span>
+                              {ord.drug_license_no && (
+                                <span className="mr-4">DL: {ord.drug_license_no}</span>
+                              )}
                               <span className="mr-4">
                                 Idempotency: {ord.idempotency_key || "—"}
                               </span>
-                              {ord.delivery_note && <span>Note: {ord.delivery_note}</span>}
+                              <span>PTR incl. 5% GST</span>
+                              {ord.delivery_note && <span className="ml-4">Note: {ord.delivery_note}</span>}
                             </td>
                           </tr>
                         )}
@@ -747,7 +820,7 @@ export function DashboardView({
                   {visibleOrders.length === 0 && (
                     <tr>
                       <td colSpan={7} className="py-8 text-center text-[#57534E]">
-                        No confirmed wholesale orders matching this filter.
+                        No confirmed chemist orders matching this filter.
                       </td>
                     </tr>
                   )}
@@ -756,71 +829,117 @@ export function DashboardView({
             </div>
           </div>
 
-          {/* Compact Recent Calls Table */}
-          <div className="vo-card p-4 sm:p-5">
-            <div className="mb-3 flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-[#111111]">Recent Calls</h3>
-              <span className="text-xs text-[#57534E]">
-                Showing latest {Math.min(6, data.live_calls.length)} sessions
-              </span>
+          {/* Missed Demand Today + Recent Calls Grid */}
+          <div className="grid gap-4 lg:grid-cols-12">
+            {/* Missed Demand Today */}
+            <div className="vo-card p-4 sm:p-5 lg:col-span-4">
+              <div className="mb-3 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <TrendingUp className="h-4 w-4 text-[#EA580C]" />
+                  <h3 className="text-sm font-semibold text-[#111111]">
+                    Missed Demand Today
+                  </h3>
+                </div>
+                <span className="rounded-full border border-[#FED7AA] bg-[#FFF4EC] px-2 py-0.5 text-[10px] font-semibold text-[#C2410C]">
+                  {data.kpis.missed_demand_today ?? (data.missed_demand?.length || 0)} requests
+                </span>
+              </div>
+              {(!data.missed_demand || data.missed_demand.length === 0) ? (
+                <p className="py-8 text-center text-xs text-[#57534E]">
+                  No unstocked molecule requests logged yet today.
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                  {data.missed_demand.map((md, idx) => (
+                    <div
+                      key={`${md.query_text}-${idx}`}
+                      className="vo-subcard flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-[#111111]">
+                          &ldquo;{md.query_text}&rdquo;
+                        </div>
+                        <div className="text-[11px] text-[#57534E] truncate">
+                          Last asked by {md.shop_name} · {formatIstDateTime(md.last_asked_at)}
+                        </div>
+                      </div>
+                      <span className="shrink-0 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-800">
+                        {md.ask_count}×
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-[#EAE5DD] text-[11px] uppercase tracking-wider text-[#57534E]">
-                  <tr>
-                    <th className="py-2 pr-3">Time (IST)</th>
-                    <th className="py-2 pr-3">Retailer / Caller</th>
-                    <th className="py-2 pr-3">Channel</th>
-                    <th className="py-2 pr-3">Lang</th>
-                    <th className="py-2 pr-3">Status</th>
-                    <th className="py-2 pr-3">Turns</th>
-                    <th className="py-2 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#EAE5DD]">
-                  {data.live_calls.slice(0, 6).map((lc) => (
-                    <tr key={lc.call_id} className="text-[#111111]">
-                      <td className="py-2.5 pr-3 text-[#57534E]">
-                        {formatIstDateTime(lc.started_at)}
-                      </td>
-                      <td className="py-2.5 pr-3 font-semibold">{lc.shop_name}</td>
-                      <td className="py-2.5 pr-3 text-[#57534E]">
-                        {lc.direction.toUpperCase()}
-                      </td>
-                      <td className="py-2.5 pr-3 font-mono text-[11px] text-[#57534E]">
-                        {lc.language}
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusBadgeClass(
-                            lc.status
-                          )}`}
-                        >
-                          {lc.status}
-                        </span>
-                      </td>
-                      <td className="py-2.5 pr-3 text-[#57534E]">{lc.transcript.length}</td>
-                      <td className="py-2.5 text-right space-x-2">
-                        <button
-                          type="button"
-                          onClick={() => handleInspectCall(lc.call_id, lc.shop_name)}
-                          className="rounded-lg border border-[#EAE5DD] bg-[#FAF8F5] px-2.5 py-1 text-[11px] font-medium text-[#111111] hover:border-[#EA580C]"
-                        >
-                          Trace
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onSelectCall?.(lc.call_id)}
-                          className="text-[11px] font-semibold text-[#C2410C] hover:underline"
-                        >
-                          Console →
-                        </button>
-                      </td>
+            {/* Compact Recent Calls Table */}
+            <div className="vo-card p-4 sm:p-5 lg:col-span-8">
+              <div className="mb-3 flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-[#111111]">Recent Calls</h3>
+                <span className="text-xs text-[#57534E]">
+                  Latest {Math.min(6, data.live_calls.length)} chemist calls
+                </span>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#EAE5DD] text-[11px] uppercase tracking-wider text-[#57534E]">
+                    <tr>
+                      <th className="py-2 pr-3">Time (IST)</th>
+                      <th className="py-2 pr-3">Chemist / Caller</th>
+                      <th className="py-2 pr-3">Channel</th>
+                      <th className="py-2 pr-3">Lang</th>
+                      <th className="py-2 pr-3">Status</th>
+                      <th className="py-2 pr-3">Turns</th>
+                      <th className="py-2 text-right">Actions</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-[#EAE5DD]">
+                    {data.live_calls.slice(0, 6).map((lc) => (
+                      <tr key={lc.call_id} className="text-[#111111]">
+                        <td className="py-2.5 pr-3 text-[#57534E]">
+                          {formatIstDateTime(lc.started_at)}
+                        </td>
+                        <td className="py-2.5 pr-3 font-semibold">{lc.shop_name}</td>
+                        <td className="py-2.5 pr-3 text-[#57534E]">
+                          {lc.direction.toUpperCase()}
+                        </td>
+                        <td className="py-2.5 pr-3 font-mono text-[11px] text-[#57534E]">
+                          {lc.language}
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusBadgeClass(
+                              lc.status
+                            )}`}
+                          >
+                            {lc.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 pr-3 tabular-nums text-[#57534E]">
+                          {lc.transcript.length}
+                        </td>
+                        <td className="py-2.5 text-right space-x-2">
+                          <button
+                            type="button"
+                            onClick={() => handleInspectCall(lc.call_id, lc.shop_name)}
+                            className="rounded-lg border border-[#EAE5DD] bg-[#FAF8F5] px-2.5 py-1 text-[11px] font-medium text-[#111111] hover:border-[#EA580C]"
+                          >
+                            Trace
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openCall?.(lc.call_id)}
+                            className="text-[11px] font-semibold text-[#C2410C] hover:underline"
+                          >
+                            Open →
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         </div>
@@ -1105,6 +1224,20 @@ export function DashboardView({
         title={inspectedCallTitle}
         onClose={() => setDrawerOpen(false)}
       />
+
+      {slipOrder && (
+        <WhatsAppSlipModal
+          open={Boolean(slipOrder)}
+          onClose={() => setSlipOrder(null)}
+          orderId={slipOrder.id}
+          shopName={slipOrder.shop_name}
+          drugLicenseNo={slipOrder.drug_license_no}
+          phone={slipOrder.retailer_phone}
+          items={slipOrder.items}
+          totalInr={slipOrder.total_inr}
+          confirmedAt={slipOrder.confirmed_at}
+        />
+      )}
     </div>
   );
 }

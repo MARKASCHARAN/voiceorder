@@ -1,8 +1,11 @@
 export interface Retailer {
   id: number;
   shop_name: string;
+  contact_name?: string;
   phone: string;
   preferred_lang: string;
+  drug_license_no?: string;
+  drug_license_status?: "VERIFIED" | "PENDING" | "EXPIRED" | string;
   typical_items_note: string;
 }
 
@@ -12,8 +15,18 @@ export interface Product {
   brand: string;
   variant: string;
   unit: string;
+  count_unit?: string;
   category: string;
+  aliases?: string[];
   price_paise: number;
+  mrp_paise?: number | null;
+  gst_pct?: number;
+  schedule_type?: "OTC" | "SCHEDULE_K" | "WELLNESS" | "DEVICE" | "LICENCED_SYRUP" | "SCHEDULE_H" | "SCHEDULE_H1" | string;
+  orderable_by_ai?: boolean;
+  allow_substitution?: boolean;
+  units_per_box?: number;
+  batch_no?: string | null;
+  expiry_ym?: string | null;
   stock: number;
   is_active: boolean;
 }
@@ -22,10 +35,19 @@ export interface DraftItem {
   product_id: number;
   product_label: string;
   quantity: number;
+  unit?: string;
+  count_unit?: string;
   unit_price_paise: number;
   unit_price_inr: string;
   line_total_paise?: number;
   line_total_inr: string;
+  mrp_paise?: number | null;
+  mrp_inr?: string | null;
+  gst_pct?: number;
+  schedule_type?: string;
+  units_per_box?: number;
+  batch_no?: string | null;
+  expiry_ym?: string | null;
   current_stock?: number;
 }
 
@@ -64,6 +86,9 @@ export interface CallSession {
   id: string;
   retailer_id: number | null;
   shop_name: string | null;
+  contact_name?: string;
+  drug_license_no?: string;
+  drug_license_status?: string;
   caller_phone: string | null;
   direction?: "web" | "inbound" | "outbound";
   exotel_call_sid?: string | null;
@@ -159,6 +184,7 @@ export interface AgentSettings {
   tts_provider?: TtsProviderMode;
   tts_speaker?: string;
   tts_pace: number;
+  after_hours_mode?: boolean;
   voice_notes: string;
   custom_greeting: string;
   language_voices?: Record<string, string>;
@@ -251,25 +277,39 @@ export interface LiveCallSummary {
   ended_at: string | null;
 }
 
+export interface MissedDemandItem {
+  query_text: string;
+  ask_count: number;
+  last_asked_at: string | null;
+  shop_name: string;
+}
+
 export interface DashboardOverview {
   kpis: {
     todays_calls: number;
     confirmed_orders: number;
+    today_order_value_paise?: number;
+    today_order_value_inr?: string;
     needs_attention: number;
     pending_callbacks: number;
+    missed_demand_today?: number;
     fallback_events: number;
   };
   confirmed_orders: Array<{
     id: number;
     call_id: string;
     shop_name: string;
+    contact_name?: string;
     retailer_phone: string;
+    drug_license_no?: string;
+    drug_license_status?: string;
     status: string;
     delivery_note: string;
     total_paise: number;
     total_inr: string;
     idempotency_key: string | null;
     confirmed_at: string | null;
+    is_legacy?: boolean;
     items: DraftItem[];
   }>;
   handoff_queue: Array<{
@@ -278,7 +318,10 @@ export interface DashboardOverview {
     direction?: string;
     exotel_call_sid?: string | null;
     shop_name: string;
+    contact_name?: string;
     retailer_phone: string;
+    drug_license_no?: string;
+    drug_license_status?: string;
     language: string;
     handoff_reason: string | null;
     handoff_summary: Record<string, unknown>;
@@ -298,4 +341,5 @@ export interface DashboardOverview {
   phoenix_url: string;
   recent_events: CallEventItem[];
   error_events?: CallEventItem[];
+  missed_demand?: MissedDemandItem[];
 }

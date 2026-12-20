@@ -113,6 +113,24 @@ export async function submitCallback(
   });
 }
 
+export async function setCallDraftItem(
+  callId: string,
+  productId: number,
+  quantity: number,
+  confirmClearAll = false
+): Promise<{ ok: boolean; bundle: CallBundle; action?: string; error?: string; message?: string }> {
+  const res = await fetch(`/api/calls/${callId}/draft-item`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ product_id: productId, quantity, confirm_clear_all: confirmClearAll }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(body?.message || body?.detail || `HTTP ${res.status}`);
+  }
+  return body;
+}
+
 export async function endCall(callId: string): Promise<CallBundle> {
   return apiFetch<CallBundle>(`/api/calls/${callId}/end`, { method: "POST" });
 }
