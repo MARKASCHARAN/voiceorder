@@ -29,13 +29,13 @@ async def test_human_handoff_leaves_order_in_human_review_and_dashboard_controls
     db_pool, active_call_id, test_settings
 ):
     ctx = ToolContext(pool=db_pool, call_id=active_call_id)
-    surf = await search_catalogue(ctx, "surf excel 1kg")
-    await update_draft_item(ctx, surf["matches"][0]["product_id"], 2)
+    dolo = await search_catalogue(ctx, "Dolo 650")
+    await update_draft_item(ctx, dolo["matches"][0]["product_id"], 2)
 
     handoff = await request_human_handoff(
         ctx,
         reason="price_dispute",
-        summary="Retailer asking for bulk discount on Surf Excel 1kg",
+        summary="Chemist asking for bulk discount on Dolo 650",
     )
     assert handoff["ok"] is True
     assert handoff["handoff_status"] == "handoff_requested"
@@ -84,7 +84,7 @@ async def test_outage_simulation_fails_gracefully_in_langgraph_without_crashing(
                 id="tc_outage_1",
                 function=SimpleNamespace(
                     name="search_catalogue",
-                    arguments=json.dumps({"query": "surf excel"}),
+                    arguments=json.dumps({"query": "dolo 650"}),
                 ),
             )
             return SimpleNamespace(
@@ -120,7 +120,7 @@ async def test_outage_simulation_fails_gracefully_in_langgraph_without_crashing(
 
     turn = await runner.run_turn(
         call_id=str(active_call_id),
-        user_text="2 Surf Excel bhej do",
+        user_text="2 Dolo 650 bhej do",
         simulate_outage=True,
     )
     assert "स्टॉक" in turn["reply_text"]
@@ -225,7 +225,7 @@ async def test_langgraph_postgres_checkpointer_and_force_groq_429_toggle(
     # Second turn resumes persisted Postgres checkpoint history for the same thread_id
     t2 = await runner.run_turn(
         call_id=str(active_call_id),
-        user_text="Surf Excel chahiye",
+        user_text="Dolo 650 chahiye",
         force_groq_429=True,
     )
     assert t2["active_provider"] == "gemini"

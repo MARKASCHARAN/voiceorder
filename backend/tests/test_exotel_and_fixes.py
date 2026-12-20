@@ -23,6 +23,7 @@ from app.agent.tools import (
     confirm_order,
     dispatch_tool,
     end_call_tool,
+    find_alternatives,
     get_current_draft,
     get_last_confirmed_order,
     prepare_order_readback,
@@ -96,25 +97,25 @@ def test_pcm_audio_roundtrip_resampling_and_vad():
 async def test_exact_sku_search_is_unambiguous_and_confirm_keeps_session_active(db_pool, active_call_id):
     ctx = ToolContext(pool=db_pool, call_id=active_call_id)
 
-    # Exact brand + size must resolve unambiguously without stalling
-    exact_surf = await search_catalogue(ctx, "Surf Excel 1kg")
-    assert exact_surf["ok"] is True
-    assert exact_surf["count"] == 1
-    assert exact_surf["is_ambiguous"] is False
-    assert exact_surf["matches"][0]["unit"] == "1kg"
+    # Exact SKU search must resolve unambiguously without stalling
+    exact_dolo = await search_catalogue(ctx, "Dolo 650")
+    assert exact_dolo["ok"] is True
+    assert exact_dolo["count"] == 1
+    assert exact_dolo["is_ambiguous"] is False
+    assert exact_dolo["matches"][0]["count_unit"] == "strip"
 
-    exact_salt = await search_catalogue(ctx, "Tata Salt")
-    assert exact_salt["ok"] is True
-    assert exact_salt["count"] == 1
-    assert exact_salt["is_ambiguous"] is False
+    exact_electral = await search_catalogue(ctx, "Electral 21.8g")
+    assert exact_electral["ok"] is True
+    assert exact_electral["count"] == 1
+    assert exact_electral["is_ambiguous"] is False
 
-    # Omitting size on Surf Excel stays ambiguous
-    ambig_surf = await search_catalogue(ctx, "Surf Excel")
-    assert ambig_surf["is_ambiguous"] is True
-    assert ambig_surf["count"] == 2
+    # Omitting size/variant on Dettol stays ambiguous (125ml vs 500ml)
+    ambig_dettol = await search_catalogue(ctx, "Dettol")
+    assert ambig_dettol["is_ambiguous"] is True
+    assert ambig_dettol["count"] == 2
 
     # Confirming order keeps call_sessions.status active until explicit hangup
-    await update_draft_item(ctx, exact_surf["matches"][0]["product_id"], 2)
+    await update_draft_item(ctx, exact_dolo["matches"][0]["product_id"], 2)
     await prepare_order_readback(ctx)
     confirmed = await confirm_order(ctx, explicit_customer_confirmed=True, idempotency_key="keep-call-open-1")
     assert confirmed["ok"] is True
@@ -138,7 +139,7 @@ async def test_per_turn_tool_badges_do_not_repeat_across_turns(db_pool, active_c
         has_tool_result_last = msgs[-1]["role"] == "tool"
         if not has_tool_result_last:
             turn_num += 1
-            query = "Tata Salt" if turn_num == 1 else "Surf Excel 1kg"
+            query = "Electral 21.8g" if turn_num == 1 else "Dolo 650"
             tc = SimpleNamespace(
                 id=f"tc_turn_{turn_num}",
                 function=SimpleNamespace(name="search_catalogue", arguments=json.dumps({"query": query})),
@@ -155,12 +156,12 @@ async def test_per_turn_tool_badges_do_not_repeat_across_turns(db_pool, active_c
     router = MultiProviderLLMRouter(test_settings, clients={"groq": SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=scripted_llm)))})
     runner = VoiceOrderGraphRunner(pool=db_pool, router=router, settings=test_settings, checkpointer=checkpointer)
 
-    r1 = await runner.run_turn(call_id=str(active_call_id), user_text="Tata Salt")
-    assert [t["args"]["query"] for t in r1["tool_traces"]] == ["Tata Salt"]
+    r1 = await runner.run_turn(call_id=str(active_call_id), user_text="Electral 21.8g")
+    assert [t["args"]["query"] for t in r1["tool_traces"]] == ["Electral 21.8g"]
 
-    r2 = await runner.run_turn(call_id=str(active_call_id), user_text="Surf Excel 1kg")
+    r2 = await runner.run_turn(call_id=str(active_call_id), user_text="Dolo 650")
     # Turn 2 MUST contain ONLY Turn 2's tool call, NOT Turn 1's!
-    assert [t["args"]["query"] for t in r2["tool_traces"]] == ["Surf Excel 1kg"]
+    assert [t["args"]["query"] for t in r2["tool_traces"]] == ["Dolo 650"]
 
 
 @pytest.mark.asyncio
@@ -275,12 +276,12 @@ async def test_exotel_outbound_passthru_status_and_ws_handshake(db_pool, test_se
 async def test_agent_settings_three_languages_only_and_end_call_tool(db_pool, active_call_id, test_settings):
     # Verify Telugu, Hindi/Hinglish, and English language detection strictly (no Kannada/Tamil/Marathi drift)
     assert infer_text_language("నమస్కారం 2 ప్యాకెట్లు పంపండి") == "te-IN"
-    assert infer_text_language("नमस्ते, 2 चीनी भेज दो") == "hi-IN"
-    assert infer_text_language("2 Tata Salt aur 1 Surf Excel chahiye") == "hi-IN"
-    assert infer_text_language("Please send two packs of Tata Salt") == "en-IN"
+    assert infer_text_language("नमस्ते, 2 ग्लूकोज़ भेज दो") == "hi-IN"
+    assert infer_text_language("2 Dolo 650 aur 1 Electral chahiye") == "hi-IN"
+    assert infer_text_language("Please send two strips of Dolo 650") == "en-IN"
 
     ctx = ToolContext(pool=db_pool, call_id=active_call_id)
-    sugar = await search_catalogue(ctx, "चीनी")
+    sugar = await search_catalogue(ctx, "ग्लूकोज़")
     assert sugar["ok"] is True and sugar["count"] >= 2
 
     # Verify agent_settings restricts languages & voices strictly to Telugu, Hindi/Hinglish, English
@@ -430,18 +431,18 @@ async def test_enabled_languages_stt_hint_speech_cleanup_and_retailer_language(d
 async def test_overview_search_roundrobin_keyterms_adaptive_vad_and_repeat_greeting(db_pool, active_call_id):
     ctx = ToolContext(pool=db_pool, call_id=active_call_id)
 
-    # 1. Broad wholesale query returns actual DB categories without inventing empty results
+    # 1. Broad wholesale query returns actual DB pharma categories without inventing empty results
     overview = await search_catalogue(ctx, "wholesale available products")
     assert overview["ok"] is True
     assert overview.get("is_overview") is True
-    assert "Cooking Oil" in overview["categories"]
-    assert "Detergent" in overview["categories"]
+    assert "Fever & Pain" in overview["categories"]
+    assert "Hydration & ORS" in overview["categories"]
     assert "Pulses" not in overview["categories"]
 
-    # 2. Round-robin keyterms guarantee every brand across all 15 seeded SKUs fits inside 50 slots
+    # 2. Round-robin keyterms guarantee core pharma brands fit inside 50 slots
     keyterms = await get_stt_keyterms(db_pool, limit=50)
     assert len(keyterms) <= 50
-    for expected_brand in ("Surf Excel", "Freedom", "Madhur", "Maggi", "Colgate", "Parle-G"):
+    for expected_brand in ("Dolo 650", "Crocin Advance", "Electral ORS Powder", "Dettol Antiseptic Liquid", "Volini Pain Relief Spray", "Amoxicillin 500mg"):
         assert expected_brand in keyterms
 
     # 3. Adaptive short-clause VAD waits past 600ms silence on <900ms speech, snapping after 800ms total silence
@@ -458,15 +459,15 @@ async def test_overview_search_roundrobin_keyterms_adaptive_vad_and_repeat_greet
 
     # 4. Concise AI-disclosed inbound/outbound greetings without awkward shop-name honorifics
     last_summary = await get_last_confirmed_order_summary(db_pool, 1)
-    assert last_summary and "Freedom" in last_summary
+    assert last_summary and "Dolo 650" in last_summary
     text_hi, lang_hi = greeting_for_retailer(
-        {"shop_name": "Sri Lakshmi Kirana", "preferred_lang": "hi-IN"},
+        {"shop_name": "Sri Lakshmi Medicals", "preferred_lang": "hi-IN"},
         {"default_language": "hi-IN", "enabled_languages": ["hi-IN", "en-IN"], "custom_greeting": ""},
         last_order_summary=last_summary,
         direction="inbound",
     )
     assert lang_hi == "hi-IN"
-    assert "AI" in text_hi and "Sri Lakshmi Kirana" in text_hi and "जी!" not in text_hi
+    assert "AI" in text_hi and "Sri Lakshmi Medicals" in text_hi and "जी!" not in text_hi
 
     # 5. Soft hold ringback tone chunks align cleanly to 320-byte Exotel PCM framing
     hold_chunks = _generate_hold_ringback_chunks(16000)
@@ -479,35 +480,35 @@ async def test_session_808b81f5_order_integrity_units_version_lock_and_milk_ambi
 
     ctx = ToolContext(pool=db_pool, call_id=active_call_id)
 
-    # 1. Generic "milk packet" must surface BOTH Amul Taaza and Amul Gold as ambiguous
-    milk = await search_catalogue(ctx, "milk packet")
-    assert milk["ok"] is True
-    assert milk["is_ambiguous"] is True
-    milk_names = {m["name"] for m in milk["matches"]}
-    assert {"Amul Taaza", "Amul Gold"}.issubset(milk_names)
-    assert all(m["count_unit"] == "packet" for m in milk["matches"])
+    # 1. Generic "paracetamol" must surface BOTH Dolo 650 and Crocin Advance as ambiguous
+    pcm = await search_catalogue(ctx, "paracetamol")
+    assert pcm["ok"] is True
+    assert pcm["is_ambiguous"] is True
+    pcm_names = {m["name"] for m in pcm["matches"]}
+    assert {"Dolo 650", "Crocin Advance"}.issubset(pcm_names)
+    assert all(m["count_unit"] == "strip" for m in pcm["matches"])
 
-    # 2. insufficient_stock returns authoritative count unit ("packet" for 1L milk, "pack" for Wheel)
-    taaza_id = next(m["product_id"] for m in milk["matches"] if m["name"] == "Amul Taaza")
-    gold_id = next(m["product_id"] for m in milk["matches"] if m["name"] == "Amul Gold")
-    wheel = await search_catalogue(ctx, "Wheel 1kg")
-    wheel_id = wheel["matches"][0]["product_id"]
+    # 2. insufficient_stock returns authoritative count unit ("strip" for Dolo 650, "bottle" for Betadine 10%)
+    dolo_id = next(m["product_id"] for m in pcm["matches"] if m["name"] == "Dolo 650")
+    crocin_id = next(m["product_id"] for m in pcm["matches"] if m["name"] == "Crocin Advance")
+    betadine = await search_catalogue(ctx, "Betadine")
+    betadine_id = betadine["matches"][0]["product_id"]
 
-    short_gold = await update_draft_item(ctx, gold_id, 25)
-    assert short_gold["ok"] is False and short_gold["error"] == "insufficient_stock"
-    assert short_gold["unit"] == "packet"
-    assert "packet" in short_gold["message"]
+    short_crocin = await update_draft_item(ctx, crocin_id, 99)
+    assert short_crocin["ok"] is False and short_crocin["error"] == "insufficient_stock"
+    assert short_crocin["unit"] == "strip"
+    assert "strip" in short_crocin["message"]
 
-    short_wheel = await update_draft_item(ctx, wheel_id, 45)
-    assert short_wheel["ok"] is False and short_wheel["error"] == "insufficient_stock"
-    assert short_wheel["unit"] == "pack"
+    short_bet = await update_draft_item(ctx, betadine_id, 25)
+    assert short_bet["ok"] is False and short_bet["error"] == "insufficient_stock"
+    assert short_bet["unit"] == "bottle"
 
     # 3. confirm_order LLM schema exposes NO idempotency_key
     confirm_schema = next(s["function"] for s in TOOL_SCHEMAS if s["function"]["name"] == "confirm_order")
     assert "idempotency_key" not in confirm_schema["parameters"]["properties"]
 
-    # 4. draft_version / readback_version locking & total accuracy (20 Taaza * 68 + 15 Gold * 76 = 2500)
-    up1 = await update_draft_item(ctx, taaza_id, 20)
+    # 4. draft_version / readback_version locking & total accuracy (20 Dolo * 20 + 15 Crocin * 16 = ₹640)
+    up1 = await update_draft_item(ctx, dolo_id, 20)
     assert up1["ok"] is True
     ver_after_1 = up1["draft"]["draft_version"]
 
@@ -515,18 +516,18 @@ async def test_session_808b81f5_order_integrity_units_version_lock_and_milk_ambi
     assert rb1["ok"] is True and rb1["draft"]["readback_version"] == ver_after_1
 
     # Editing draft bumps draft_version and invalidates previous readback_version
-    up2 = await update_draft_item(ctx, gold_id, 15)
+    up2 = await update_draft_item(ctx, crocin_id, 15)
     assert up2["ok"] is True
     assert up2["draft"]["draft_version"] > ver_after_1
     assert up2["draft"]["readback_version"] is None
-    assert up2["draft"]["total_paise"] == 20 * 6800 + 15 * 7600 == 250000
+    assert up2["draft"]["total_paise"] == 20 * 2000 + 15 * 1600 == 64000
 
     # Confirming with stale readback must be rejected cleanly with exact draft
     stale = await dispatch_tool(ctx, "confirm_order", {"explicit_customer_confirmed": True})
     assert stale["ok"] is False and stale["error"] == "readback_required"
 
     rb2 = await prepare_order_readback(ctx)
-    assert rb2["ok"] is True and rb2["draft"]["total_paise"] == 250000
+    assert rb2["ok"] is True and rb2["draft"]["total_paise"] == 64000
 
     # Placeholder/LLM-style key rejected on direct confirm_order
     bad_key = await confirm_order(ctx, explicit_customer_confirmed=True, idempotency_key="call-12345-confirm-1")
@@ -540,8 +541,8 @@ async def test_session_808b81f5_order_integrity_units_version_lock_and_milk_ambi
     )
     assert confirmed["ok"] is True
     assert confirmed["status"] == "confirmed"
-    assert confirmed["total_paise"] == 250000
-    assert confirmed["total_inr"] == "₹2500"
+    assert confirmed["total_paise"] == 64000
+    assert confirmed["total_inr"] == "₹640"
     assert sum(i["quantity"] * i["unit_price_paise"] for i in confirmed["items"]) == confirmed["total_paise"]
     expected_key = f"{active_call_id}:{confirmed['order_id']}:v{up2['draft']['draft_version']}"
     assert confirmed["idempotency_key"] == expected_key
@@ -551,7 +552,7 @@ async def test_session_808b81f5_order_integrity_units_version_lock_and_milk_ambi
     async with db_pool.connection() as conn:
         await conn.execute("INSERT INTO call_sessions (id, status) VALUES (%s, 'active')", (other_call,))
     other_ctx = ToolContext(pool=db_pool, call_id=other_call)
-    await update_draft_item(other_ctx, wheel_id, 1)
+    await update_draft_item(other_ctx, betadine_id, 1)
     await prepare_order_readback(other_ctx)
     conflict = await confirm_order(other_ctx, explicit_customer_confirmed=True, idempotency_key=expected_key)
     assert conflict["ok"] is False and conflict["error"] == "idempotency_key_conflict"
@@ -559,20 +560,20 @@ async def test_session_808b81f5_order_integrity_units_version_lock_and_milk_ambi
     # 5. Lockout after confirmation: prepare_order_readback & update_draft_item reject ORDER_ALREADY_CONFIRMED
     locked_rb = await prepare_order_readback(ctx)
     assert locked_rb["ok"] is False and locked_rb["error"] == "ORDER_ALREADY_CONFIRMED"
-    locked_edit = await update_draft_item(ctx, wheel_id, 1)
+    locked_edit = await update_draft_item(ctx, betadine_id, 1)
     assert locked_edit["ok"] is False and locked_edit["error"] == "ORDER_ALREADY_CONFIRMED"
 
-    # 6. Reply sanitizer overrides hallucinated ₹3184 when DB committed ₹2500
+    # 6. Reply sanitizer overrides hallucinated ₹3184 when DB committed ₹640
     sanitized = _enforce_authoritative_confirmation_reply(
-        "आपका ऑर्डर सफलतापूर्वक दर्ज हो गया है। 20 अमूल ताज़ा और 15 अमूल गोल्ड, कुल ₹3184।",
+        "आपका ऑर्डर सफलतापूर्वक दर्ज हो गया है। 20 Dolo और 15 Crocin, कुल ₹3184।",
         [{"tool": "confirm_order", "args": {}, "result": confirmed}],
         "Enabled Languages: hi-IN, en-IN.",
     )
-    assert "₹2500" in sanitized and "3184" not in sanitized
+    assert "₹640" in sanitized and "3184" not in sanitized
 
-    # 7. Metro Mini Mart (en-IN) greets in English under Auto-Detect regardless of voice preset
+    # 7. Metro Health Pharmacy (en-IN) greets in English under Auto-Detect regardless of voice preset
     text_en, lang_en = greeting_for_retailer(
-        {"shop_name": "Metro Mini Mart", "preferred_lang": "en-IN"},
+        {"shop_name": "Metro Health Pharmacy", "preferred_lang": "en-IN"},
         {
             "default_language": "auto",
             "language_mode": "auto_mirror",
@@ -582,12 +583,12 @@ async def test_session_808b81f5_order_integrity_units_version_lock_and_milk_ambi
         },
     )
     assert lang_en == "en-IN"
-    assert "Metro Mini Mart" in text_en
+    assert "Metro Health Pharmacy" in text_en
 
     # Restore stock mutated in test DB for cleanliness
     async with db_pool.connection() as conn:
-        await conn.execute("UPDATE products SET stock = 30 WHERE id = %s", (taaza_id,))
-        await conn.execute("UPDATE products SET stock = 24 WHERE id = %s", (gold_id,))
+        await conn.execute("UPDATE products SET stock = 45 WHERE id = %s", (dolo_id,))
+        await conn.execute("UPDATE products SET stock = 30 WHERE id = %s", (crocin_id,))
 
 
 @pytest.mark.asyncio
@@ -596,25 +597,25 @@ async def test_session_0d1937d4_aliases_bulk_clear_loop_fallback_handoff_and_gre
 ):
     ctx = ToolContext(pool=db_pool, call_id=active_call_id)
 
-    # 1. Devanagari & Telugu script aliases must match Salt, Milk, Oil, Sugar, Detergent directly
-    hindi_salt = await search_catalogue(ctx, "नमक")
-    assert hindi_salt["ok"] is True and any(m["name"] == "Tata Salt" for m in hindi_salt["matches"])
-    telugu_salt = await search_catalogue(ctx, "ఉప్పు")
-    assert telugu_salt["ok"] is True and any(m["name"] == "Tata Salt" for m in telugu_salt["matches"])
-    hindi_sugar = await search_catalogue(ctx, "चीनी")
-    assert hindi_sugar["ok"] is True and any(m["name"] == "Madhur" for m in hindi_sugar["matches"])
+    # 1. Devanagari & Telugu script aliases must match Dolo, ORS, Headache, and Antiseptic SKUs directly
+    hindi_dolo = await search_catalogue(ctx, "डोलो")
+    assert hindi_dolo["ok"] is True and any(m["name"] == "Dolo 650" for m in hindi_dolo["matches"])
+    telugu_ors = await search_catalogue(ctx, "ఓఆర్ఎస్")
+    assert telugu_ors["ok"] is True and any("Electral" in m["name"] for m in telugu_ors["matches"])
+    hindi_pain = await search_catalogue(ctx, "सिरदर्द")
+    assert hindi_pain["ok"] is True and any(m["name"] == "Saridon New" for m in hindi_pain["matches"])
 
     # 2. Repeated request_human_handoff appends both escalations instead of overwriting the first
     h1 = await request_human_handoff(
         ctx,
         reason="customer_requested_additions_after_confirmation",
-        summary="Customer requested 2 more Amul Taaza packets after confirming.",
+        summary="Customer requested 2 more Dolo 650 strips after confirming.",
     )
     assert h1["ok"] is True
     h2 = await request_human_handoff(
         ctx,
         reason="price_dispute",
-        summary="Caller asked for price discount via shopkeeper.",
+        summary="Caller asked for price discount via pharmacist.",
     )
     assert h2["ok"] is True
     async with db_pool.connection() as conn:
@@ -628,13 +629,18 @@ async def test_session_0d1937d4_aliases_bulk_clear_loop_fallback_handoff_and_gre
     assert "price_dispute" in row["handoff_reason"]
     escalations = row["handoff_summary_json"]["escalations"]
     assert len(escalations) == 2
-    assert "2 more Amul Taaza" in row["handoff_summary_json"]["summary"]
+    assert "2 more Dolo 650" in row["handoff_summary_json"]["summary"]
     assert "discount" in row["handoff_summary_json"]["summary"]
 
     # 3. Multi-turn LangGraph: bulk wipe guard + loop-cap / empty-reply fallback uses live Postgres draft
     class _ScriptedLoopClient:
         def __init__(self, handler):
             self.chat = SimpleNamespace(completions=SimpleNamespace(create=handler))
+
+    dolo_sku = await search_catalogue(ctx, "Dolo 650")
+    crocin_sku = await search_catalogue(ctx, "Crocin Advance")
+    p1_id = dolo_sku["matches"][0]["product_id"]     # ₹20 (2000 paise)
+    p2_id = crocin_sku["matches"][0]["product_id"]   # ₹16 (1600 paise)
 
     call_step = 0
 
@@ -653,14 +659,14 @@ async def test_session_0d1937d4_aliases_bulk_clear_loop_fallback_handoff_and_gre
                                     id="tc_a1",
                                     function=SimpleNamespace(
                                         name="update_draft_item",
-                                        arguments=json.dumps({"product_id": 4, "quantity": 1}),
+                                        arguments=json.dumps({"product_id": p1_id, "quantity": 1}),
                                     ),
                                 ),
                                 SimpleNamespace(
                                     id="tc_a2",
                                     function=SimpleNamespace(
                                         name="update_draft_item",
-                                        arguments=json.dumps({"product_id": 5, "quantity": 1}),
+                                        arguments=json.dumps({"product_id": p2_id, "quantity": 1}),
                                     ),
                                 ),
                             ],
@@ -669,7 +675,7 @@ async def test_session_0d1937d4_aliases_bulk_clear_loop_fallback_handoff_and_gre
                 ],
                 usage=SimpleNamespace(prompt_tokens=20, completion_tokens=20, total_tokens=40),
             )
-        # Turn A step 2: return confirm of those 2 items
+        # Turn A step 2: return confirm of those 2 items with stale empty phrase
         if call_step == 2:
             return SimpleNamespace(
                 choices=[
@@ -694,14 +700,14 @@ async def test_session_0d1937d4_aliases_bulk_clear_loop_fallback_handoff_and_gre
                                     id="tc_b1",
                                     function=SimpleNamespace(
                                         name="update_draft_item",
-                                        arguments=json.dumps({"product_id": 4, "quantity": 0}),
+                                        arguments=json.dumps({"product_id": p1_id, "quantity": 0}),
                                     ),
                                 ),
                                 SimpleNamespace(
                                     id="tc_b2",
                                     function=SimpleNamespace(
                                         name="update_draft_item",
-                                        arguments=json.dumps({"product_id": 5, "quantity": 0}),
+                                        arguments=json.dumps({"product_id": p2_id, "quantity": 0}),
                                     ),
                                 ),
                             ],
@@ -725,7 +731,7 @@ async def test_session_0d1937d4_aliases_bulk_clear_loop_fallback_handoff_and_gre
                 ],
                 usage=SimpleNamespace(prompt_tokens=20, completion_tokens=20, total_tokens=40),
             )
-        # Turn C step 1: Mutate Taaza qty=2 and then return tool_calls indefinitely until iteration cap (empty content)
+        # Turn C step 1: Mutate Dolo qty=2 and then return tool_calls indefinitely until iteration cap (empty content)
         return SimpleNamespace(
             choices=[
                 SimpleNamespace(
@@ -736,7 +742,7 @@ async def test_session_0d1937d4_aliases_bulk_clear_loop_fallback_handoff_and_gre
                                 id=f"tc_loop_{call_step}",
                                 function=SimpleNamespace(
                                     name="update_draft_item",
-                                    arguments=json.dumps({"product_id": 4, "quantity": 2}),
+                                    arguments=json.dumps({"product_id": p1_id, "quantity": 2}),
                                 ),
                             )
                         ],
@@ -757,13 +763,13 @@ async def test_session_0d1937d4_aliases_bulk_clear_loop_fallback_handoff_and_gre
         await checkpointer.setup()
         runner = VoiceOrderGraphRunner(pool=db_pool, router=router, settings=test_settings, checkpointer=checkpointer)
 
-        # Turn A: model adds 2 items (Taaza + Gold = ₹144) yet falsely outputs "खाली है" -> DB fallback fixes it!
+        # Turn A: model adds 2 items (Dolo 20 + Crocin 16 = ₹36) yet falsely outputs "खाली है" -> DB fallback fixes it!
         t_a = await runner.run_turn(
             call_id=str(loop_call_id),
             user_text="दोनों add कर दो",
             retailer_context="Enabled Languages: hi-IN, en-IN.",
         )
-        assert "₹144" in t_a["reply_text"]
+        assert "₹36" in t_a["reply_text"]
         assert "खाली" not in t_a["reply_text"]
 
         # Turn B: bulk wipe without confirm_clear_all blocked -> draft keeps both items intact
@@ -776,35 +782,35 @@ async def test_session_0d1937d4_aliases_bulk_clear_loop_fallback_handoff_and_gre
         snap_b = await get_current_draft(ToolContext(pool=db_pool, call_id=loop_call_id))
         assert len(snap_b["items"]) == 2
 
-        # Turn C: hits max_tool_iterations_per_turn with empty text -> falls back cleanly to live Postgres draft (₹212)
+        # Turn C: hits max_tool_iterations_per_turn with empty text -> falls back cleanly to live Postgres draft (2*20 + 16 = ₹56)
         t_c = await runner.run_turn(
             call_id=str(loop_call_id),
-            user_text="Taaza 2 कर दो",
+            user_text="Dolo 2 कर दो",
             retailer_context="Enabled Languages: hi-IN, en-IN.",
         )
-        assert "₹212" in t_c["reply_text"]
+        assert "₹56" in t_c["reply_text"]
         assert "खाली" not in t_c["reply_text"]
 
-    # 4. Natural inbound vs outbound shop greetings without "Metro Mini Mart जी!"
+    # 4. Natural inbound vs outbound shop greetings without awkward shop-name honorifics
     out_en, lang_out_en = greeting_for_retailer(
-        {"shop_name": "Metro Mini Mart", "preferred_lang": "en-IN"},
+        {"shop_name": "Metro Health Pharmacy", "preferred_lang": "en-IN"},
         {"default_language": "auto", "enabled_languages": ["te-IN", "hi-IN", "en-IN"], "custom_greeting": ""},
         direction="outbound",
     )
     assert lang_out_en == "en-IN"
-    assert "Ready to order?" in out_en
+    assert "Ready with today's restock list?" in out_en
 
     out_hi, lang_out_hi = greeting_for_retailer(
-        {"shop_name": "Metro Mini Mart", "preferred_lang": "en-IN"},
+        {"shop_name": "Metro Health Pharmacy", "preferred_lang": "en-IN"},
         {"default_language": "hi-IN", "enabled_languages": ["hi-IN"], "custom_greeting": ""},
         direction="outbound",
     )
     assert lang_out_hi == "hi-IN"
-    assert "Metro Mini Mart जी" not in out_hi
+    assert "Metro Health Pharmacy जी" not in out_hi
     assert "AI असिस्टेंट" in out_hi
 
     out_te, lang_out_te = greeting_for_retailer(
-        {"shop_name": "Sri Lakshmi Kirana", "preferred_lang": "te-IN"},
+        {"shop_name": "Sri Lakshmi Medicals", "preferred_lang": "te-IN"},
         {"default_language": "auto", "enabled_languages": ["te-IN", "hi-IN", "en-IN"], "custom_greeting": ""},
         direction="outbound",
     )
@@ -1069,14 +1075,14 @@ async def test_production_hardening_guards_parallel_tools_dedup_locks_and_auth(d
                                     id="ro_1",
                                     function=SimpleNamespace(
                                         name="search_catalogue",
-                                        arguments=json.dumps({"query": "Tata Salt"}),
+                                        arguments=json.dumps({"query": "Dolo 650"}),
                                     ),
                                 ),
                                 SimpleNamespace(
                                     id="ro_2",
                                     function=SimpleNamespace(
                                         name="search_catalogue",
-                                        arguments=json.dumps({"query": "Surf Excel 1kg"}),
+                                        arguments=json.dumps({"query": "Electral 21.8g"}),
                                     ),
                                 ),
                             ],
@@ -1112,8 +1118,8 @@ async def test_production_hardening_guards_parallel_tools_dedup_locks_and_auth(d
     with patch("app.agent.graph.dispatch_tool", side_effect=slow_dispatch):
         await ro_runner.run_turn(
             call_id=str(ro_call_id),
-            user_text="Salt and Surf",
-            retailer_context="Identified retailer: Metro Mini Mart",
+            user_text="Dolo and Electral",
+            retailer_context="Identified chemist: Metro Health Pharmacy",
         )
     assert all(sc == SYSTEM_PROMPT for sc in seen_system_contents)
     assert max_conc == 2  # Proof that read-only tools ran concurrently via asyncio.gather
@@ -1602,7 +1608,8 @@ async def test_session_fbb3a656_stt_unknown_phonetic_categories_prefix_and_groq_
     ctx = ToolContext(pool=db_pool, call_id=active_call_id)
     cats = await list_categories(ctx)
     assert cats["ok"] is True
-    assert "Cooking Oil" in cats["categories"]
+    assert "Fever & Pain" in cats["categories"]
+    assert "Hydration & ORS" in cats["categories"]
     assert all("sku_count" in item and "in_stock_count" in item for item in cats["category_counts"])
 
     ov = await search_catalogue(ctx, "all")
@@ -1670,25 +1677,25 @@ async def test_session_317a9c1b_live_state_human_review_and_beverages_lookup(db_
     from app.agent.prompts import SYSTEM_PROMPT
     from app.api.call_store import build_agent_call_context
 
-    # (a) search_catalogue("beverages") returns actual Beverages SKUs (no coffee)
+    # (a) search_catalogue("hydration") returns actual Hydration & ORS SKUs (no coffee)
     cid = _uuid.uuid4()
     async with db_pool.connection() as conn:
         await conn.execute("INSERT INTO call_sessions (id, status) VALUES (%s, 'active')", (cid,))
     ctx = ToolContext(pool=db_pool, call_id=cid)
 
-    bev = await search_catalogue(ctx, "beverages")
-    assert bev["ok"] is True
-    assert bev["count"] == 2
-    bev_names = {m["name"] for m in bev["matches"]}
-    assert bev_names == {"Tata Tea Gold", "Red Label"}
-    assert all("coffee" not in m["label"].lower() for m in bev["matches"])
+    hyd = await search_catalogue(ctx, "hydration")
+    assert hyd["ok"] is True
+    assert hyd["count"] >= 3
+    hyd_names = {m["name"] for m in hyd["matches"]}
+    assert {"Electral ORS Powder", "Electral ORS Mini", "Electrokind ORS"}.issubset(hyd_names)
+    assert all("coffee" not in m["label"].lower() for m in hyd["matches"])
 
-    bev_hin = await search_catalogue(ctx, "beverages mein kya kya hai")
-    assert {m["name"] for m in bev_hin["matches"]} == {"Tata Tea Gold", "Red Label"}
+    hyd_hin = await search_catalogue(ctx, "ors mein kya kya hai")
+    assert "Electral ORS Powder" in {m["name"] for m in hyd_hin["matches"]}
 
     # (b) Add item then escalate -> order enters human_review and prepare_order_readback strictly rejects
-    taaza = await search_catalogue(ctx, "Amul Taaza 1L")
-    pid = taaza["matches"][0]["product_id"]
+    dolo = await search_catalogue(ctx, "Dolo 650")
+    pid = dolo["matches"][0]["product_id"]
     await update_draft_item(ctx, pid, 2)
     await request_human_handoff(ctx, reason="price_dispute", summary="Caller wants discount")
 
@@ -1696,7 +1703,7 @@ async def test_session_317a9c1b_live_state_human_review_and_beverages_lookup(db_
     assert rb_blocked["ok"] is False
     assert rb_blocked["error"] == "ORDER_IN_HUMAN_REVIEW"
     assert len(rb_blocked["draft"]["items"]) == 1
-    assert rb_blocked["draft"]["total_inr"] == "₹136"
+    assert rb_blocked["draft"]["total_inr"] == "₹40"
 
     # Also verify human_connected status reflects inside trailing turn context while SYSTEM_PROMPT stays byte-stable
     async with db_pool.connection() as conn:
@@ -1707,7 +1714,7 @@ async def test_session_317a9c1b_live_state_human_review_and_beverages_lookup(db_
     async def scripted_ctx_capture(**kwargs):
         seen_messages.append(kwargs["messages"])
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content="You're already connected to the shopkeeper to finalize your ₹136 order.", tool_calls=None))],
+            choices=[SimpleNamespace(message=SimpleNamespace(content="You're already connected to the pharmacist to finalize your ₹40 order.", tool_calls=None))],
             usage=SimpleNamespace(prompt_tokens=150, completion_tokens=20, total_tokens=170),
         )
 
@@ -1717,7 +1724,7 @@ async def test_session_317a9c1b_live_state_human_review_and_beverages_lookup(db_
     )
     runner = VoiceOrderGraphRunner(pool=db_pool, router=router, settings=test_settings, checkpointer=None)
     ret_ctx = build_agent_call_context(
-        {"shop_name": "Sri Lakshmi Kirana", "caller_phone": "+919848011111", "status": "human_connected"},
+        {"shop_name": "Sri Lakshmi Medicals", "caller_phone": "+919848011111", "drug_license_no": "TS-HYD-20B-44102", "drug_license_status": "VERIFIED", "status": "human_connected"},
         {"default_language": "auto", "language_mode": "auto_mirror", "enabled_languages": ["te-IN", "hi-IN", "en-IN"]},
         "en-IN",
     )
@@ -1726,7 +1733,7 @@ async def test_session_317a9c1b_live_state_human_review_and_beverages_lookup(db_
         user_text="What items are in my cart right now?",
         retailer_context=ret_ctx,
     )
-    assert "shopkeeper" in res["reply_text"]
+    assert "pharmacist" in res["reply_text"]
     assert len(seen_messages) == 1
     sent = seen_messages[0]
     assert sent[0] == {"role": "system", "content": SYSTEM_PROMPT}
@@ -1734,6 +1741,116 @@ async def test_session_317a9c1b_live_state_human_review_and_beverages_lookup(db_
     assert "Live DB State:" in tail_user
     assert "call_status=human_connected" in tail_user
     assert "order_status=human_review" in tail_user
-    assert "2 × Amul Taaza (Toned Milk, 1L) = ₹136" in tail_user
-    assert "total=₹136" in tail_user
+    assert "2 × Dolo 650" in tail_user
+    assert "total=₹40" in tail_user
     assert "STRICTLY mirror this current turn's language (en-IN)" in tail_user
+
+
+@pytest.mark.asyncio
+async def test_voiceorder_pharma_compliance_guards_and_copilot_draft_api(db_pool, test_settings):
+    import uuid as _uuid
+    from app.api.rate_limit import InMemoryRateLimiter
+    from app.api.routes_calls import router as calls_router
+    from app.api.routes_dashboard import router as dashboard_router
+    from app.api.ws_calls import CallWebSocketManager
+
+    # Verify all 29 active pharma SKUs and 3 licensed chemists are seeded
+    async with db_pool.connection() as conn:
+        sku_cnt = await (await conn.execute("SELECT COUNT(*) AS c FROM products WHERE is_active = TRUE")).fetchone()
+        assert int(sku_cnt["c"]) == 29
+        metro = await (
+            await conn.execute("SELECT id, drug_license_status FROM retailers WHERE shop_name = 'Metro Health Pharmacy'")
+        ).fetchone()
+        sri = await (
+            await conn.execute("SELECT id, drug_license_status FROM retailers WHERE shop_name = 'Sri Lakshmi Medicals'")
+        ).fetchone()
+        assert metro["drug_license_status"] == "EXPIRED"
+        assert sri["drug_license_status"] == "VERIFIED"
+
+    # (a) Schedule H / H1 hard block + Rule 65(11-A) no-substitution + PTR price masking
+    cid_sri = _uuid.uuid4()
+    cid_metro = _uuid.uuid4()
+    async with db_pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO call_sessions (id, retailer_id, status) VALUES (%s, %s, 'active')",
+            (cid_sri, sri["id"]),
+        )
+        await conn.execute(
+            "INSERT INTO call_sessions (id, retailer_id, status) VALUES (%s, %s, 'active')",
+            (cid_metro, metro["id"]),
+        )
+
+    ctx_sri = ToolContext(pool=db_pool, call_id=cid_sri, retailer_id=sri["id"])
+    ctx_metro = ToolContext(pool=db_pool, call_id=cid_metro, retailer_id=metro["id"])
+
+    amox = await search_catalogue(ctx_sri, "Amoxicillin 500mg")
+    assert amox["ok"] is True and amox["count"] >= 1
+    amox_row = amox["matches"][0]
+    assert amox_row["schedule_type"] == "SCHEDULE_H"
+    assert amox_row["price_paise"] is None  # PTR masked on restricted Rx items
+    assert amox_row["orderable_by_ai"] is False
+
+    blocked_amox = await update_draft_item(ctx_sri, amox_row["product_id"], 5)
+    assert blocked_amox["ok"] is False
+    assert blocked_amox["error"] == "PRESCRIPTION_ONLY_HANDOFF_REQUIRED"
+
+    alpraz = await search_catalogue(ctx_sri, "Alprazolam")
+    assert alpraz["ok"] is True and alpraz["matches"][0]["schedule_type"] == "SCHEDULE_H1"
+    blocked_h1 = await update_draft_item(ctx_sri, alpraz["matches"][0]["product_id"], 2)
+    assert blocked_h1["ok"] is False and blocked_h1["error"] == "PRESCRIPTION_ONLY_HANDOFF_REQUIRED"
+
+    # Rule 65(11-A): find_alternatives refuses to substitute any Schedule H / H1 drug
+    blocked_sub = await find_alternatives(ctx_sri, product_id=amox_row["product_id"])
+    assert blocked_sub["ok"] is False
+    assert blocked_sub["error"] == "SUBSTITUTION_PROHIBITED_RULE_65_11A"
+
+    # (b) 2026 G.S.R. 477(E) Form 20B/21B syrup gate: EXPIRED Metro Health blocked; VERIFIED Sri Lakshmi allowed
+    syrup = await search_catalogue(ctx_metro, "Paracetamol Oral Suspension 100ml")
+    assert syrup["ok"] is True and syrup["matches"][0]["schedule_type"] == "LICENCED_SYRUP"
+    syrup_id = syrup["matches"][0]["product_id"]
+
+    syrup_blocked = await update_draft_item(ctx_metro, syrup_id, 2)
+    assert syrup_blocked["ok"] is False
+    assert syrup_blocked["error"] == "DRUG_LICENSE_REQUIRED"
+    assert syrup_blocked["rule"] == "G.S.R. 477(E)"
+
+    syrup_allowed = await update_draft_item(ctx_sri, syrup_id, 2)
+    assert syrup_allowed["ok"] is True
+    assert syrup_allowed["draft"]["total_paise"] == 9000  # 2 x ₹45 demo PTR
+
+    # (c) Missed demand logging when a molecule is not stocked
+    missed = await search_catalogue(ctx_sri, "Montelukast Levocetirizine")
+    assert missed["ok"] is True and missed["count"] == 0
+
+    # (d) Co-pilot REST endpoint /api/calls/{id}/draft-item + dashboard overview KPIs/missed_demand
+    dolo = await search_catalogue(ctx_sri, "Dolo 650")
+    dolo_id = dolo["matches"][0]["product_id"]
+
+    app = FastAPI()
+    app.include_router(calls_router)
+    app.include_router(dashboard_router)
+    app.state.db_pool = db_pool
+    app.state.settings = test_settings
+    app.state.llm_router = MultiProviderLLMRouter(test_settings, clients={})
+    app.state.ws_manager = CallWebSocketManager()
+    app.state.rate_limiter = InMemoryRateLimiter()
+    app.state.call_locks = {}
+
+    with TestClient(app) as client:
+        ok_resp = client.post(
+            f"/api/calls/{cid_sri}/draft-item",
+            json={"product_id": dolo_id, "quantity": 3},
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["draft"]["total_inr"] == "₹150"  # 90 + 3*20
+
+        rx_resp = client.post(
+            f"/api/calls/{cid_sri}/draft-item",
+            json={"product_id": amox_row["product_id"], "quantity": 2},
+        )
+        assert rx_resp.status_code == 409
+        assert rx_resp.json()["error"] == "PRESCRIPTION_ONLY_HANDOFF_REQUIRED"
+
+        ov = client.get("/api/dashboard/overview").json()
+        assert "today_order_value_inr" in ov["kpis"]
+        assert any(md["query_text"] == "Montelukast Levocetirizine" for md in ov["missed_demand"])

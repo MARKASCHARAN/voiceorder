@@ -22,27 +22,25 @@ from app.agent.tools import (
 async def test_ambiguous_search_returns_multiple_matches(db_pool, active_call_id):
     ctx = ToolContext(pool=db_pool, call_id=active_call_id)
 
-    surf = await search_catalogue(ctx, "surf excel")
-    assert surf["ok"] is True
-    assert surf["is_ambiguous"] is True
-    units = {m["unit"] for m in surf["matches"]}
-    assert {"500g", "1kg"}.issubset(units)
+    dolo_search = await search_catalogue(ctx, "paracetamol")
+    assert dolo_search["ok"] is True
+    assert dolo_search["is_ambiguous"] is True
+    names = {m["name"] for m in dolo_search["matches"]}
+    assert {"Dolo 650", "Crocin Advance"}.issubset(names)
 
-    # Colloquial Hindi / Telugu aliases should also return ambiguous salt options
-    namak = await search_catalogue(ctx, "namak")
-    assert namak["is_ambiguous"] is True
-    assert len(namak["matches"]) >= 2
+    # Colloquial Hindi / Telugu aliases should also resolve clearly
+    dolo_hi = await search_catalogue(ctx, "डोलो")
+    assert any(m["name"] == "Dolo 650" for m in dolo_hi["matches"])
 
-    uppu = await search_catalogue(ctx, "uppu")
-    assert uppu["is_ambiguous"] is True
-    assert len(uppu["matches"]) >= 2
+    dolo_te = await search_catalogue(ctx, "డోలో")
+    assert any(m["name"] == "Dolo 650" for m in dolo_te["matches"])
 
 
 @pytest.mark.asyncio
 async def test_update_draft_replaces_quantity_without_duplicates_and_resets_status(db_pool, active_call_id):
     ctx = ToolContext(pool=db_pool, call_id=active_call_id)
-    surf = await search_catalogue(ctx, "surf excel 1kg")
-    product_id = surf["matches"][0]["product_id"]
+    dolo = await search_catalogue(ctx, "Dolo 650")
+    product_id = dolo["matches"][0]["product_id"]
 
     res1 = await update_draft_item(ctx, product_id=product_id, quantity=2)
     assert res1["ok"] is True
@@ -69,36 +67,36 @@ async def test_update_draft_replaces_quantity_without_duplicates_and_resets_stat
 async def test_insufficient_stock_and_find_alternatives(db_pool, active_call_id):
     ctx = ToolContext(pool=db_pool, call_id=active_call_id)
 
-    # Fortune Sunlite has seeded stock=2
-    fortune = await search_catalogue(ctx, "fortune")
-    fortune_id = fortune["matches"][0]["product_id"]
-    too_many = await update_draft_item(ctx, product_id=fortune_id, quantity=5)
+    # Glucon-D Regular Refill has seeded stock=2
+    glucon = await search_catalogue(ctx, "glucon d refill")
+    glucon_id = glucon["matches"][0]["product_id"]
+    too_many = await update_draft_item(ctx, product_id=glucon_id, quantity=5)
     assert too_many["ok"] is False
     assert too_many["error"] == "insufficient_stock"
     assert too_many["available_stock"] == 2
 
-    # Saffola Gold has seeded stock=0
-    saffola = await search_catalogue(ctx, "saffola")
-    saffola_id = saffola["matches"][0]["product_id"]
-    oos = await update_draft_item(ctx, product_id=saffola_id, quantity=1)
+    # Dettol 125ml has seeded stock=0 -> suggests Savlon 100ml
+    dettol = await search_catalogue(ctx, "dettol 125ml")
+    dettol_id = dettol["matches"][0]["product_id"]
+    oos = await update_draft_item(ctx, product_id=dettol_id, quantity=1)
     assert oos["ok"] is False
     assert oos["error"] == "out_of_stock"
 
-    alts = await find_alternatives(ctx, product_id=saffola_id)
+    alts = await find_alternatives(ctx, product_id=dettol_id)
     assert alts["ok"] is True
     alt_names = [a["label"] for a in alts["alternatives"]]
-    assert any("Freedom" in label for label in alt_names)
+    assert any("Savlon" in label for label in alt_names)
 
 
 @pytest.mark.asyncio
 async def test_concurrent_confirm_order_prevents_overselling_and_blocks_unconfirmed(db_pool):
-    # Create two independent calls both trying to buy all 2 remaining units of Fortune Sunlite
+    # Create two independent calls both trying to buy all 2 remaining units of Glucon-D Regular Refill
     async with db_pool.connection() as conn:
-        fortune = await (
-            await conn.execute("SELECT id, stock FROM products WHERE name = 'Fortune Sunlite'")
+        sku = await (
+            await conn.execute("SELECT id, stock FROM products WHERE name = 'Glucon-D Regular Refill'")
         ).fetchone()
-        assert fortune["stock"] == 2
-        fortune_id = fortune["id"]
+        assert sku["stock"] == 2
+        fortune_id = sku["id"]
 
         call1, call2 = uuid.uuid4(), uuid.uuid4()
         for cid in (call1, call2):
@@ -146,9 +144,9 @@ async def test_concurrent_confirm_order_prevents_overselling_and_blocks_unconfir
 @pytest.mark.asyncio
 async def test_idempotent_confirm_order_replay_does_not_double_decrement(db_pool, active_call_id):
     ctx = ToolContext(pool=db_pool, call_id=active_call_id)
-    tata = await search_catalogue(ctx, "tata salt")
-    pid = tata["matches"][0]["product_id"]
-    initial_stock = tata["matches"][0]["stock"]
+    electral = await search_catalogue(ctx, "Electral 21.8g")
+    pid = electral["matches"][0]["product_id"]
+    initial_stock = electral["matches"][0]["stock"]
 
     await update_draft_item(ctx, pid, 3)
     await prepare_order_readback(ctx)
