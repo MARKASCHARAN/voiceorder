@@ -43,6 +43,7 @@ export function AgentVoiceSettingsCard() {
   const [savedBanner, setSavedBanner] = useState(false);
   const [previewLangBusy, setPreviewLangBusy] = useState<string | null>(null);
   const [previewStatus, setPreviewStatus] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
@@ -180,6 +181,7 @@ export function AgentVoiceSettingsCard() {
     if (!settings || previewLangBusy) return;
     setPreviewLangBusy(langCode);
     setPreviewStatus(null);
+    setPreviewError(null);
     try {
       const cartesiaId =
         (settings.cartesia_voices?.[langCode] || "").trim() ||
@@ -193,18 +195,23 @@ export function AgentVoiceSettingsCard() {
         cartesia_voice_id: cartesiaId,
         text: customText,
       });
-      setPreviewStatus(
-        `${langCode}: ${res.tts_provider || "browser"}${res.error ? ` (${res.error})` : ""}`
-      );
-      if (res.audio_base64) {
+      if (res.ok && res.audio_base64) {
+        setPreviewStatus(
+          `${langCode}: ${res.voice_name ? `${res.voice_name} · ` : ""}${res.tts_provider || "cartesia"}`
+        );
         if (audioRef.current) audioRef.current.pause();
         const audio = new Audio(`data:audio/wav;base64,${res.audio_base64}`);
         audioRef.current = audio;
         await audio.play();
-      } else if ("speechSynthesis" in window) {
-        const utter = new SpeechSynthesisUtterance(res.text);
-        utter.lang = langCode;
-        window.speechSynthesis.speak(utter);
+      } else {
+        setPreviewError(
+          `Cartesia preview failed (${res.error || "No audio returned"}) — played browser voice fallback.`
+        );
+        if ("speechSynthesis" in window) {
+          const utter = new SpeechSynthesisUtterance(res.text);
+          utter.lang = langCode;
+          window.speechSynthesis.speak(utter);
+        }
       }
     } finally {
       setPreviewLangBusy(null);
@@ -283,6 +290,11 @@ export function AgentVoiceSettingsCard() {
               </button>
             </div>
           </div>
+          {previewError && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-800">
+              {previewError}
+            </div>
+          )}
         </div>
 
         {/* Active 3 Languages + Behavior + Pace */}
@@ -417,18 +429,26 @@ export function AgentVoiceSettingsCard() {
                   >
                     <option value="">
                       {recommendedVoiceObj
-                        ? `Auto Recommended: ${recommendedVoiceObj.name}`
+                        ? `Auto Recommended: ${recommendedVoiceObj.name}${recommendedVoiceObj.gender === "masculine" ? " (Male)" : recommendedVoiceObj.gender === "feminine" ? " (Female)" : ""}`
                         : cartesiaOptions.length
                           ? "Auto Recommended Voice"
                           : "Sync with CARTESIA_API_KEY or paste UUID below"}
                     </option>
-                    {cartesiaOptions.map((cv) => (
-                      <option key={`${lang.code}-${cv.id}`} value={cv.id}>
-                        {cv.name}
-                        {cv.gender ? ` · ${cv.gender}` : ""}
-                        {cv.is_featured ? " ★" : ""}
-                      </option>
-                    ))}
+                    {cartesiaOptions.map((cv) => {
+                      const g =
+                        cv.gender === "masculine"
+                          ? "Male"
+                          : cv.gender === "feminine"
+                            ? "Female"
+                            : cv.gender;
+                      return (
+                        <option key={`${lang.code}-${cv.id}`} value={cv.id}>
+                          {cv.name}
+                          {g ? ` · ${g}` : ""}
+                          {cv.is_featured ? " ★" : ""}
+                        </option>
+                      );
+                    })}
                   </select>
                   <input
                     type="text"

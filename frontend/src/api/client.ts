@@ -194,6 +194,8 @@ export async function previewAgentVoice(payload: {
   audio_base64: string | null;
   text: string;
   tts_provider?: string;
+  voice_id?: string | null;
+  voice_name?: string | null;
   error?: string | null;
 }> {
   return apiFetch("/api/agent/voice-preview", {
