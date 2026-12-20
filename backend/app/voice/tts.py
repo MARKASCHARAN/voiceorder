@@ -1,4 +1,4 @@
-"""Unified TTS router: Cartesia Sonic (primary when configured) -> Sarvam bulbul:v4-flash fallback -> browser fallback."""
+"""Cartesia Sonic TTS router (with browser speechSynthesis fallback when unavailable)."""
 
 from __future__ import annotations
 
@@ -12,12 +12,11 @@ import httpx
 from app.config import Settings
 from app.logging_setup import get_logger
 from app.telemetry_otel import OpenInferenceSpanKindValues, SpanAttributes, get_tracer
-from app.voice.cartesia import synthesize_cartesia_bytes
+from app.voice.cartesia import list_cartesia_voices, synthesize_cartesia_bytes
 
 logger = get_logger(__name__)
 tracer = get_tracer("voiceorder.tts")
 
-SARVAM_TTS_URL = "https://api.sarvam.ai/text-to-speech"
 VALID_TTS_LANGS = {"te-IN", "hi-IN", "en-IN"}
 _MARKDOWN_STRIP_RE = re.compile(r"[*_`#]+")
 _BULLET_LINE_RE = re.compile(r"(?m)^\s*[-•]\s+")
@@ -65,157 +64,86 @@ async def synthesize_speech(
     tts_provider: str | None = None,
     cartesia_voice_id: str | None = None,
 ) -> TTSResult:
-    """Synthesize speech via Cartesia Sonic (if selected/configured) with automatic Sarvam -> browser fallback."""
+    """Synthesize speech exclusively via Cartesia Sonic TTS (falling back to browser synthesis on error)."""
+    del speaker_override, tts_provider
     t0 = time.perf_counter()
     spoken_text = _clean_text_for_speech(text)
     lang_code = _infer_tts_language(spoken_text, preferred_lang)
     clamped_pace = max(0.5, min(2.0, float(pace or 1.0)))
 
-    requested_mode = (tts_provider or settings.tts_provider or "auto").strip().lower()
-    if requested_mode not in ("auto", "cartesia", "sarvam"):
-        requested_mode = "auto"
+    api_key = settings.cartesia_api_key.strip()
+    if not api_key or not spoken_text:
+        tts_ms = int((time.perf_counter() - t0) * 1000)
+        with tracer.start_as_current_span("voice.tts") as span:
+            span.set_attribute(SpanAttributes.OPENINFERENCE_SPAN_KIND, OpenInferenceSpanKindValues.CHAIN.value)
+            span.set_attribute(SpanAttributes.SESSION_ID, call_id)
+            span.set_attribute("tts.language_code", lang_code)
+            span.set_attribute("tts.provider", "browser_speech_synthesis")
+            span.set_attribute("tts_ms", tts_ms)
+        return TTSResult(
+            ok=False,
+            audio_base64=None,
+            mime_type="audio/wav",
+            tts_ms=tts_ms,
+            provider="browser_speech_synthesis",
+            language_code=lang_code,
+            error="CARTESIA_API_KEY not configured" if not api_key else "Empty text",
+        )
 
     resolved_cartesia_voice = (cartesia_voice_id or settings.cartesia_default_voice_id or "").strip()
-    try_cartesia = (
-        bool(spoken_text)
-        and requested_mode in ("auto", "cartesia")
-        and bool(settings.cartesia_api_key.strip())
-        and bool(resolved_cartesia_voice)
+    if not resolved_cartesia_voice:
+        catalog = await list_cartesia_voices(settings, http_client=http_client)
+        rec = catalog.get("recommended_defaults") or {}
+        resolved_cartesia_voice = (rec.get(lang_code) or rec.get("hi-IN") or "").strip()
+
+    if not resolved_cartesia_voice:
+        tts_ms = int((time.perf_counter() - t0) * 1000)
+        logger.warning("cartesia_voice_missing", call_id=call_id, lang=lang_code)
+        return TTSResult(
+            ok=False,
+            audio_base64=None,
+            mime_type="audio/wav",
+            tts_ms=tts_ms,
+            provider="browser_speech_synthesis",
+            language_code=lang_code,
+            error="No Cartesia voice ID resolved for language",
+        )
+
+    c_b64, c_ms, c_err = await synthesize_cartesia_bytes(
+        text=spoken_text,
+        lang_code=lang_code,
+        voice_id=resolved_cartesia_voice,
+        settings=settings,
+        call_id=call_id,
+        speech_sample_rate=speech_sample_rate,
+        pace=clamped_pace,
+        http_client=http_client,
     )
-
-    if try_cartesia:
-        c_b64, c_ms, c_err = await synthesize_cartesia_bytes(
-            text=spoken_text,
-            lang_code=lang_code,
-            voice_id=resolved_cartesia_voice,
-            settings=settings,
-            call_id=call_id,
-            speech_sample_rate=speech_sample_rate,
-            pace=clamped_pace,
-            http_client=http_client,
-        )
-        if c_b64:
-            return TTSResult(
-                ok=True,
-                audio_base64=c_b64,
-                mime_type="audio/wav",
-                tts_ms=c_ms,
-                provider=f"cartesia:{settings.cartesia_tts_model}",
-                language_code=lang_code,
-            )
-        logger.warning(
-            "cartesia_tts_fallback_to_sarvam",
-            call_id=call_id,
-            error=c_err,
-            lang=lang_code,
+    if c_b64:
+        return TTSResult(
+            ok=True,
+            audio_base64=c_b64,
+            mime_type="audio/wav",
+            tts_ms=c_ms,
+            provider=f"cartesia:{settings.cartesia_tts_model}",
+            language_code=lang_code,
         )
 
-    api_key = settings.sarvam_api_key.strip()
-    with tracer.start_as_current_span("voice.tts") as span:
-        span.set_attribute(SpanAttributes.OPENINFERENCE_SPAN_KIND, OpenInferenceSpanKindValues.CHAIN.value)
-        span.set_attribute(SpanAttributes.SESSION_ID, call_id)
-        span.set_attribute("tts.model", settings.sarvam_tts_model)
-        span.set_attribute("tts.language_code", lang_code)
-        span.set_attribute(SpanAttributes.INPUT_VALUE, spoken_text[:1000])
-
-        if not api_key or not spoken_text:
-            tts_ms = int((time.perf_counter() - t0) * 1000)
-            span.set_attribute("tts_ms", tts_ms)
-            span.set_attribute("tts.provider", "browser_speech_synthesis")
-            return TTSResult(
-                ok=False,
-                audio_base64=None,
-                mime_type="audio/wav",
-                tts_ms=tts_ms,
-                provider="browser_speech_synthesis",
-                language_code=lang_code,
-                error="SARVAM_API_KEY not configured" if not api_key else "Empty text",
-            )
-
-        speaker = (speaker_override if speaker_override is not None else settings.sarvam_tts_speaker).strip()
-        if settings.sarvam_tts_model == "bulbul:v3":
-            payload: dict[str, Any] = {
-                "inputs": [spoken_text[:1500]],
-                "target_language_code": lang_code,
-                "model": settings.sarvam_tts_model,
-                "speaker": speaker or "shubh",
-            }
-        else:
-            payload = {
-                "text": spoken_text[:2500],
-                "language_code": lang_code,
-                "model": settings.sarvam_tts_model,
-                "pace": clamped_pace,
-                "speech_sample_rate": speech_sample_rate,
-                "enable_preprocessing": True,
-            }
-            if speaker and "_" in speaker:
-                payload["speaker"] = speaker
-            elif speaker:
-                logger.warning(
-                    "ignoring_incompatible_v3_speaker_for_v4",
-                    call_id=call_id,
-                    speaker=speaker,
-                    model=settings.sarvam_tts_model,
-                )
-
-        headers = {
-            "api-subscription-key": api_key,
-            "Content-Type": "application/json",
-        }
-
-        owns_client = http_client is None
-        client = http_client or httpx.AsyncClient(timeout=settings.voice_http_timeout_seconds)
-
-        try:
-            resp = await client.post(SARVAM_TTS_URL, headers=headers, json=payload)
-            if resp.status_code == 200:
-                data = resp.json()
-                audios = data.get("audios") or []
-                if audios:
-                    tts_ms = int((time.perf_counter() - t0) * 1000)
-                    span.set_attribute("tts_ms", tts_ms)
-                    span.set_attribute("tts.provider", settings.sarvam_tts_model)
-                    return TTSResult(
-                        ok=True,
-                        audio_base64=audios[0],
-                        mime_type="audio/wav",
-                        tts_ms=tts_ms,
-                        provider=settings.sarvam_tts_model,
-                        language_code=lang_code,
-                    )
-
-            err_msg = f"Sarvam TTS HTTP {resp.status_code}: {resp.text[:160]}"
-            tts_ms = int((time.perf_counter() - t0) * 1000)
-            span.set_attribute("tts_ms", tts_ms)
-            span.set_attribute("tts.error", err_msg)
-            logger.warning("sarvam_tts_fallback_to_browser", call_id=call_id, error=err_msg)
-            return TTSResult(
-                ok=False,
-                audio_base64=None,
-                mime_type="audio/wav",
-                tts_ms=tts_ms,
-                provider="browser_speech_synthesis",
-                language_code=lang_code,
-                error=err_msg,
-            )
-        except Exception as exc:
-            tts_ms = int((time.perf_counter() - t0) * 1000)
-            span.set_attribute("tts_ms", tts_ms)
-            span.set_attribute("tts.error", str(exc))
-            logger.warning("sarvam_tts_exception_fallback", call_id=call_id, error=str(exc))
-            return TTSResult(
-                ok=False,
-                audio_base64=None,
-                mime_type="audio/wav",
-                tts_ms=tts_ms,
-                provider="browser_speech_synthesis",
-                language_code=lang_code,
-                error=str(exc),
-            )
-        finally:
-            if owns_client:
-                await client.aclose()
+    logger.warning(
+        "cartesia_tts_unavailable",
+        call_id=call_id,
+        error=c_err,
+        lang=lang_code,
+    )
+    return TTSResult(
+        ok=False,
+        audio_base64=None,
+        mime_type="audio/wav",
+        tts_ms=c_ms,
+        provider="browser_speech_synthesis",
+        language_code=lang_code,
+        error=c_err or "Cartesia TTS synthesis failed",
+    )
 
 
 async def resolve_tts_routing(
@@ -224,19 +152,12 @@ async def resolve_tts_routing(
     settings: Settings,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, str | None]:
-    """Resolve effective TTS provider and voice IDs for a target language."""
-    from app.api.call_store import resolve_cartesia_voice_for_lang, resolve_voice_for_lang
-    from app.voice.cartesia import list_cartesia_voices
+    """Resolve Cartesia TTS voice ID for a target language."""
+    from app.api.call_store import resolve_cartesia_voice_for_lang
 
     target_lang = lang_code or agent_cfg.get("default_language") or "hi-IN"
-    sarvam_speaker = resolve_voice_for_lang(agent_cfg, target_lang)
-
-    raw_provider = str(agent_cfg.get("tts_provider") or settings.tts_provider or "auto").strip().lower()
-    if raw_provider not in {"auto", "cartesia", "sarvam"}:
-        raw_provider = "auto"
-
     recommended_defaults: dict[str, str] | None = None
-    if raw_provider != "sarvam" and settings.cartesia_api_key.strip():
+    if settings.cartesia_api_key.strip():
         saved_for_lang = (agent_cfg.get("cartesia_voices") or {}).get(target_lang)
         if not (isinstance(saved_for_lang, str) and saved_for_lang.strip()):
             catalog = await list_cartesia_voices(settings, http_client=http_client)
@@ -250,7 +171,7 @@ async def resolve_tts_routing(
     )
 
     return {
-        "tts_provider": raw_provider,
-        "speaker_override": sarvam_speaker,
+        "tts_provider": "cartesia",
+        "speaker_override": None,
         "cartesia_voice_id": cartesia_voice_id,
     }

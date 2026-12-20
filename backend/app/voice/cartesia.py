@@ -290,3 +290,4 @@ async def synthesize_cartesia_bytes(
         finally:
             if owns_client:
                 await client.aclose()
+
