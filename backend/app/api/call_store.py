@@ -14,12 +14,18 @@ from app.agent.tools import _fetch_order_snapshot
 from app.db.pool import call_scoped_transaction, dashboard_scoped_transaction
 
 _HINGLISH_WORDS = re.compile(
-    r"\b(aur|chahiye|bhej|bhejo|kar\s?do|kitna|kitne|haan|nahi|bhaiya|bhai|namak|cheeni|doodh|sabun|tel|patta|chota|bada|baat|karni|karna|mujhe|mera|aap)\b",
+    r"\b(aur|chahiye|bhej|bhejo|kar\s?do|kitna|kitne|haan|nahi|bhaiya|bhai|namak|cheeni|doodh|sabun|tel|patta|chota|bada|baat|karni|karna|mujhe|mera|aap|kya|hai|batao|bata|dena)\b",
     re.IGNORECASE,
 )
 _TELUGU_LATIN_WORDS = re.compile(
     r"\b(kavali|pampandi|pampu|enti|anna|cheppandi|uppu|panchadara|paalu|sabbu|nune|ledhu|ledu|undi|unnayi|chalu)\b",
     re.IGNORECASE,
+)
+_HINDI_IN_TELUGU_SCRIPT = re.compile(
+    r"(?:హిందీ|ఆతా|మేరా|సాత్|ముజే|ముఝే|చయే|చాహియే|ఆప్కే|పాస్|బతా|దేనా|క్యా|కిత్నా|కిత్నే|నహీ|భయ్యా|కరో|ఔర్|హై)"
+)
+_TELUGU_IN_DEVANAGARI_SCRIPT = re.compile(
+    r"(?:कावालि|कावाली|पंपंडी|पम्पैंडे|चेप्पंडी|लेदु|उंदा|उन्नाया|मोत्तम)"
 )
 
 SUPPORTED_LANGUAGES = [
@@ -163,9 +169,12 @@ async def get_agent_settings(pool: Any) -> dict[str, Any]:
             )
             speaker = row["tts_speaker"] if row["tts_speaker"] in ALLOWED_VOICE_IDS else "shubh_enhi_ads"
             provider_val = "cartesia"
+            raw_mode = row["language_mode"] or "auto_mirror"
+            if def_lang == "auto" and raw_mode == "fixed":
+                raw_mode = "auto_mirror"
             return {
                 "default_language": def_lang,
-                "language_mode": row["language_mode"] or "auto_mirror",
+                "language_mode": raw_mode,
                 "enabled_languages": enabled,
                 "tts_provider": provider_val,
                 "tts_speaker": speaker,
@@ -248,10 +257,13 @@ async def update_agent_settings(
         candidate_speaker = "shubh_enhi_ads"
 
     candidate_provider = "cartesia"
+    candidate_mode = language_mode if language_mode in ("auto_mirror", "fixed") else current["language_mode"]
+    if candidate_def == "auto" and candidate_mode == "fixed":
+        candidate_mode = "auto_mirror"
 
     merged = {
         "default_language": candidate_def,
-        "language_mode": language_mode if language_mode in ("auto_mirror", "fixed") else current["language_mode"],
+        "language_mode": candidate_mode,
         "enabled_languages": cleaned_enabled,
         "tts_provider": candidate_provider,
         "tts_speaker": candidate_speaker,
@@ -304,24 +316,28 @@ def resolve_stt_language_hint(
     agent_cfg: dict[str, Any],
     retailer_or_session_lang: str | None = None,
 ) -> str:
-    """Choose optimal Sarvam saaras:v4 language hint across Telugu, Hindi/Hinglish, and English."""
+    """Choose Sarvam saaras:v4 language_code: always 'unknown' in multi-language auto_mirror mode."""
+    del retailer_or_session_lang  # Keep retailer.preferred_lang only for initial greeting, never lock STT per turn
     default_lang = agent_cfg.get("default_language", "auto")
+    lang_mode = agent_cfg.get("language_mode", "auto_mirror")
     enabled = [x for x in (agent_cfg.get("enabled_languages") or []) if x in ALLOWED_LANGUAGE_CODES]
     indic_enabled = [x for x in enabled if x != "en-IN"]
 
-    if default_lang in ALLOWED_LANGUAGE_CODES:
+    if lang_mode == "fixed" and default_lang in ALLOWED_LANGUAGE_CODES:
         return default_lang
-    if len(indic_enabled) == 1:
+    if len(enabled) == 1:
+        return enabled[0]
+    if len(indic_enabled) == 1 and default_lang == "auto" and set(enabled) <= {indic_enabled[0], "en-IN"}:
         return indic_enabled[0]
-    if enabled == ["en-IN"]:
-        return "en-IN"
-    if retailer_or_session_lang in enabled:
-        return retailer_or_session_lang
     return "unknown"
 
 
 def infer_text_language(text: str, fallback_lang: str = "hi-IN") -> str:
-    """Detect Telugu, Hindi/Hinglish, or Indian English cleanly."""
+    """Detect Telugu, Hindi/Hinglish, or Indian English cleanly, including phonetic cross-script."""
+    if len(_HINDI_IN_TELUGU_SCRIPT.findall(text)) >= 2:
+        return "hi-IN"
+    if _TELUGU_IN_DEVANAGARI_SCRIPT.search(text):
+        return "te-IN"
     if any("\u0c00" <= ch <= "\u0c7f" for ch in text) or _TELUGU_LATIN_WORDS.search(text):
         return "te-IN"
     if any("\u0900" <= ch <= "\u097f" for ch in text) or _HINGLISH_WORDS.search(text):

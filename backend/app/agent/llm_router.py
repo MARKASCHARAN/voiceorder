@@ -319,11 +319,40 @@ class MultiProviderLLMRouter:
                         "temperature": cfg.temperature,
                         "max_tokens": cfg.max_tokens,
                     }
+                    if provider_name == "groq" and "gpt-oss" in cfg.model.lower():
+                        kwargs["reasoning_effort"] = "low"
                     if tools:
                         kwargs["tools"] = tools
                         kwargs["tool_choice"] = "auto"
 
-                    response = await client.chat.completions.create(**kwargs)
+                    try:
+                        response = await client.chat.completions.create(**kwargs)
+                    except APIStatusError as first_err:
+                        err_text = str(first_err).lower()
+                        is_harmony_tool_400 = (
+                            provider_name == "groq"
+                            and int(first_err.status_code) == 400
+                            and (
+                                "<|channel|>" in err_text
+                                or "tool call validation failed" in err_text
+                                or "tool_use_failed" in err_text
+                            )
+                        )
+                        if not is_harmony_tool_400:
+                            raise
+                        logger.warning(
+                            "groq_harmony_tool_400_retry",
+                            call_id=call_id,
+                            model=cfg.model,
+                            error=str(first_err)[:220],
+                        )
+                        retry_kwargs = {
+                            **kwargs,
+                            "temperature": 0.0,
+                        }
+                        if tools:
+                            retry_kwargs["parallel_tool_calls"] = False
+                        response = await client.chat.completions.create(**retry_kwargs)
                     latency_ms = int((time.perf_counter() - start_ts) * 1000)
 
                     # Extract and record token counts (including cached prefix reads) BEFORE validating output,

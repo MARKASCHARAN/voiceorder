@@ -219,6 +219,11 @@ SCHEMA_STATEMENTS: list[str] = [
         updated_at = NOW()
     WHERE id = 1 AND (language_voices = '{}'::jsonb OR NOT (enabled_languages @> '["te-IN", "hi-IN", "en-IN"]'::jsonb AND enabled_languages <@ '["te-IN", "hi-IN", "en-IN"]'::jsonb AND (language_voices ? 'te-IN')))
     """,
+    """
+    UPDATE agent_settings
+    SET language_mode = 'auto_mirror', updated_at = NOW()
+    WHERE id = 1 AND default_language = 'auto' AND language_mode = 'fixed'
+    """,
     "CREATE INDEX IF NOT EXISTS idx_products_category ON products(category)",
     "CREATE INDEX IF NOT EXISTS idx_call_sessions_status ON call_sessions(status)",
     "CREATE INDEX IF NOT EXISTS idx_orders_call_id ON orders(call_id)",

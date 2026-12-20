@@ -28,6 +28,17 @@ logger = get_logger(__name__)
 tracer = get_tracer("voiceorder.graph")
 
 
+_LANG_LABEL_PREFIX_RE = re.compile(
+    r"^\s*(?:తెలుగు|हिन्दी|हिंदी|English|Hindi|Telugu|Hinglish|Tenglish)\s*[:\-–—]\s*",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_language_label_prefix(reply_text: str) -> str:
+    """Remove accidental literal language-label prefixes like 'తెలుగు:' or 'हिन्दी:'."""
+    return _LANG_LABEL_PREFIX_RE.sub("", reply_text or "").strip()
+
+
 def _format_count_unit_local(count_unit: str, lang: str) -> str:
     if lang == "te-IN":
         return {"packet": "ప్యాకెట్", "pack": "ప్యాక్", "case": "కేస్"}.get(count_unit, count_unit)
@@ -409,7 +420,7 @@ class VoiceOrderGraphRunner:
                         has_confirm_clear = True
         block_bulk_clear = len(zero_delete_indices) >= 2 and not has_confirm_clear
 
-        read_only_tools = {"search_catalogue", "find_alternatives", "get_last_confirmed_order"}
+        read_only_tools = {"list_categories", "search_catalogue", "find_alternatives", "get_last_confirmed_order"}
 
         async def _run_one_tool(idx: int, tc: dict[str, Any]) -> tuple[int, str, dict[str, Any], dict[str, Any], int, str, str]:
             fn_name = tc["function"]["name"]
@@ -581,6 +592,7 @@ class VoiceOrderGraphRunner:
                     break
 
             tool_traces = final_state.get("turn_tool_traces", [])
+            reply_text = _strip_language_label_prefix(reply_text)
             reply_text = _enforce_authoritative_confirmation_reply(
                 reply_text,
                 tool_traces,
@@ -592,7 +604,7 @@ class VoiceOrderGraphRunner:
                 for t in (tool_traces or [])
             )
             if not reply_text and had_end_call:
-                end_lang = _detect_reply_lang(user_text, retailer_context)
+                end_lang = _detect_reply_lang("", retailer_context)
                 if end_lang == "te-IN":
                     reply_text = "ధన్యవాదాలు, మళ్ళీ కాల్ చేయండి! మీ రోజు శుభప్రదంగా ఉండాలి."
                 elif end_lang == "en-IN":

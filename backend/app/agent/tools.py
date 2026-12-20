@@ -453,6 +453,46 @@ async def get_last_confirmed_order(ctx: ToolContext) -> dict[str, Any]:
     }
 
 
+async def list_categories(ctx: ToolContext) -> dict[str, Any]:
+    """Return active wholesale product categories and SKU counts (no hallucination-prone price/SKU dumps)."""
+    outage = await _check_outage_with_bounded_retry(ctx, "list_categories")
+    if outage:
+        return outage
+
+    async with ctx.pool.connection() as conn:
+        rows = await (
+            await conn.execute(
+                """
+                SELECT category,
+                       COUNT(*)::int AS sku_count,
+                       SUM(CASE WHEN stock > 0 THEN 1 ELSE 0 END)::int AS in_stock_count
+                FROM products
+                WHERE is_active = TRUE
+                GROUP BY category
+                ORDER BY MIN(id)
+                """
+            )
+        ).fetchall()
+
+    cat_rows = [
+        {
+            "category": r["category"],
+            "sku_count": int(r["sku_count"]),
+            "in_stock_count": int(r["in_stock_count"]),
+        }
+        for r in rows
+    ]
+    return {
+        "ok": True,
+        "categories": [r["category"] for r in cat_rows],
+        "category_counts": cat_rows,
+        "note": (
+            "Category names & counts only. Summarize categories briefly in 1 spoken sentence and ask which "
+            "category/item they want. NEVER state prices or stock without calling search_catalogue first."
+        ),
+    }
+
+
 _OVERVIEW_QUERY_TOKENS = {
     "wholesale",
     "all",
@@ -532,30 +572,24 @@ async def search_catalogue(ctx: ToolContext, query: str) -> dict[str, Any]:
                 scored.append((score, row))
 
     if is_pure_overview or (not scored and any(tok in _OVERVIEW_QUERY_TOKENS for tok in core_tokens)):
-        by_cat: dict[str, list[dict[str, Any]]] = {}
-        for r in rows:
-            by_cat.setdefault(r["category"], []).append(
-                {
-                    "product_id": r["id"],
-                    "label": _product_label(r),
-                    "category": r["category"],
-                    "unit": r["unit"],
-                    "count_unit": _count_unit_for_product(r),
-                    "price_inr": format_paise_inr(r["price_paise"]),
-                    "stock": r["stock"],
-                    "in_stock": r["stock"] > 0,
-                }
-            )
-        overview_matches = [items[0] for items in by_cat.values() if items]
+        cat_overview = await list_categories(ctx)
+        if not cat_overview.get("ok"):
+            return cat_overview
+        cat_names = cat_overview["categories"]
         return {
             "ok": True,
             "query": query,
             "is_overview": True,
             "is_ambiguous": False,
-            "categories": list(by_cat.keys()),
-            "categories_summary": {cat: [i["label"] for i in items] for cat, items in by_cat.items()},
-            "count": len(overview_matches),
-            "matches": overview_matches,
+            "categories": cat_names,
+            "category_counts": cat_overview["category_counts"],
+            "count": len(cat_names),
+            "matches": [],
+            "message": (
+                "Overview returns categories only (no product prices or SKU list). "
+                "Summarize ONLY these categories in 1 crisp spoken sentence and ask which category or item they want; "
+                "NEVER guess prices or read out all SKUs."
+            ),
         }
 
     scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
@@ -1360,6 +1394,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     }
                 },
                 "required": ["phone_or_shop_name"],
+                "additionalProperties": False,
             },
         },
     },
@@ -1368,7 +1403,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "get_last_confirmed_order",
             "description": "Read-only lookup of the returning retailer's last confirmed past order (never adds items into the active call cart automatically).",
-            "parameters": {"type": "object", "properties": {}},
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_categories",
+            "description": "List available wholesale product categories and active SKU counts when caller asks generally what products/categories exist.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
         },
     },
     {
@@ -1385,6 +1428,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     }
                 },
                 "required": ["query"],
+                "additionalProperties": False,
             },
         },
     },
@@ -1399,6 +1443,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "category": {"type": "string", "description": "Category name such as 'Cooking Oil' or 'Detergent'."},
                     "product_id": {"type": "integer", "description": "Optional unavailable product ID to exclude and infer category from."},
                 },
+                "additionalProperties": False,
             },
         },
     },
@@ -1407,7 +1452,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "get_current_draft",
             "description": "Inspect the current active draft order items, authoritative unit prices, running total, and status.",
-            "parameters": {"type": "object", "properties": {}},
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
         },
     },
     {
@@ -1426,6 +1471,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["product_id", "quantity"],
+                "additionalProperties": False,
             },
         },
     },
@@ -1439,6 +1485,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "properties": {
                     "delivery_note": {"type": "string", "description": "Optional delivery instructions from the caller."}
                 },
+                "additionalProperties": False,
             },
         },
     },
@@ -1518,6 +1565,8 @@ async def dispatch_tool(ctx: ToolContext, name: str, arguments: dict[str, Any]) 
         return await identify_retailer(ctx, str(arguments.get("phone_or_shop_name", "")))
     if name == "get_last_confirmed_order":
         return await get_last_confirmed_order(ctx)
+    if name == "list_categories":
+        return await list_categories(ctx)
     if name == "search_catalogue":
         return await search_catalogue(ctx, str(arguments.get("query", "")))
     if name == "find_alternatives":
