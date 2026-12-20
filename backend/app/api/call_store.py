@@ -63,13 +63,43 @@ DEFAULT_AGENT_SETTINGS = {
     "default_language": "auto",
     "language_mode": "auto_mirror",
     "enabled_languages": ["te-IN", "hi-IN", "en-IN"],
+    "tts_provider": "auto",
     "tts_speaker": "shubh_enhi_ads",
     "language_voices": dict(DEFAULT_LANGUAGE_VOICES),
+    "cartesia_voices": {},
     "custom_greetings": {},
     "tts_pace": 1.0,
     "voice_notes": "",
     "custom_greeting": "",
 }
+
+
+def _normalize_cartesia_voices(raw: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for lang, vid in raw.items():
+            if lang in ALLOWED_LANGUAGE_CODES and isinstance(vid, str) and 0 < len(vid.strip()) <= 120:
+                out[lang] = vid.strip()
+    return out
+
+
+def resolve_cartesia_voice_for_lang(
+    agent_cfg: dict[str, Any],
+    lang_code: str,
+    recommended_defaults: dict[str, str] | None = None,
+    env_default: str = "",
+) -> str | None:
+    """Pick saved per-language Cartesia Voice UUID, falling back to GET /voices defaults or env."""
+    resolved = lang_code if lang_code in ALLOWED_LANGUAGE_CODES else "hi-IN"
+    saved = (agent_cfg.get("cartesia_voices") or {}).get(resolved)
+    if isinstance(saved, str) and saved.strip():
+        return saved.strip()
+    rec = (recommended_defaults or {}).get(resolved)
+    if isinstance(rec, str) and rec.strip():
+        return rec.strip()
+    if env_default and env_default.strip():
+        return env_default.strip()
+    return None
 
 
 def _normalize_language_voices(raw: Any) -> dict[str, str]:
@@ -111,8 +141,8 @@ async def get_agent_settings(pool: Any) -> dict[str, Any]:
                 await conn.execute(
                     """
                     SELECT default_language, language_mode, enabled_languages,
-                           tts_speaker, language_voices, custom_greetings,
-                           tts_pace, voice_notes, custom_greeting
+                           tts_provider, tts_speaker, language_voices, cartesia_voices,
+                           custom_greetings, tts_pace, voice_notes, custom_greeting
                     FROM agent_settings WHERE id = 1
                     """
                 )
@@ -132,12 +162,17 @@ async def get_agent_settings(pool: Any) -> dict[str, Any]:
                 else "auto"
             )
             speaker = row["tts_speaker"] if row["tts_speaker"] in ALLOWED_VOICE_IDS else "shubh_enhi_ads"
+            provider_val = str(row.get("tts_provider") or "auto").strip().lower()
+            if provider_val not in ("auto", "cartesia", "sarvam"):
+                provider_val = "auto"
             return {
                 "default_language": def_lang,
                 "language_mode": row["language_mode"] or "auto_mirror",
                 "enabled_languages": enabled,
+                "tts_provider": provider_val,
                 "tts_speaker": speaker,
                 "language_voices": _normalize_language_voices(row.get("language_voices")),
+                "cartesia_voices": _normalize_cartesia_voices(row.get("cartesia_voices")),
                 "custom_greetings": _normalize_custom_greetings(row.get("custom_greetings")),
                 "tts_pace": float(row["tts_pace"] or 1.0),
                 "voice_notes": row["voice_notes"] or "",
@@ -148,6 +183,7 @@ async def get_agent_settings(pool: Any) -> dict[str, Any]:
     return {
         **DEFAULT_AGENT_SETTINGS,
         "language_voices": dict(DEFAULT_LANGUAGE_VOICES),
+        "cartesia_voices": {},
         "custom_greetings": {},
     }
 
@@ -158,8 +194,10 @@ async def update_agent_settings(
     default_language: str | None = None,
     language_mode: str | None = None,
     enabled_languages: list[str] | None = None,
+    tts_provider: str | None = None,
     tts_speaker: str | None = None,
     language_voices: dict[str, str] | None = None,
+    cartesia_voices: dict[str, str] | None = None,
     custom_greetings: dict[str, str] | None = None,
     tts_pace: float | None = None,
     voice_notes: str | None = None,
@@ -185,6 +223,16 @@ async def update_agent_settings(
             if lang in ALLOWED_LANGUAGE_CODES and sp in VOICES_BY_LANG.get(lang, set()):
                 merged_voices[lang] = sp
 
+    merged_cartesia = dict(current.get("cartesia_voices") or {})
+    if cartesia_voices is not None:
+        for lang, vid in cartesia_voices.items():
+            if lang in ALLOWED_LANGUAGE_CODES:
+                cleaned_vid = (vid or "").strip()
+                if cleaned_vid:
+                    merged_cartesia[lang] = cleaned_vid[:120]
+                else:
+                    merged_cartesia.pop(lang, None)
+
     merged_greetings = dict(current["custom_greetings"])
     if custom_greetings is not None:
         for lang, txt in custom_greetings.items():
@@ -201,12 +249,20 @@ async def update_agent_settings(
     if candidate_speaker not in ALLOWED_VOICE_IDS:
         candidate_speaker = "shubh_enhi_ads"
 
+    candidate_provider = (
+        tts_provider if tts_provider is not None else current.get("tts_provider", "auto")
+    ).strip().lower()
+    if candidate_provider not in ("auto", "cartesia", "sarvam"):
+        candidate_provider = "auto"
+
     merged = {
         "default_language": candidate_def,
         "language_mode": language_mode if language_mode in ("auto_mirror", "fixed") else current["language_mode"],
         "enabled_languages": cleaned_enabled,
+        "tts_provider": candidate_provider,
         "tts_speaker": candidate_speaker,
         "language_voices": _normalize_language_voices(merged_voices),
+        "cartesia_voices": _normalize_cartesia_voices(merged_cartesia),
         "custom_greetings": _normalize_custom_greetings(merged_greetings),
         "tts_pace": max(0.5, min(2.0, float(tts_pace if tts_pace is not None else current["tts_pace"]))),
         "voice_notes": voice_notes if voice_notes is not None else current["voice_notes"],
@@ -217,20 +273,22 @@ async def update_agent_settings(
             """
             INSERT INTO agent_settings (
                 id, default_language, language_mode, enabled_languages,
-                tts_speaker, language_voices, custom_greetings,
-                tts_pace, voice_notes, custom_greeting, updated_at
+                tts_provider, tts_speaker, language_voices, cartesia_voices,
+                custom_greetings, tts_pace, voice_notes, custom_greeting, updated_at
             )
             VALUES (
                 1, %(default_language)s, %(language_mode)s, %(enabled_languages)s,
-                %(tts_speaker)s, %(language_voices)s, %(custom_greetings)s,
-                %(tts_pace)s, %(voice_notes)s, %(custom_greeting)s, NOW()
+                %(tts_provider)s, %(tts_speaker)s, %(language_voices)s, %(cartesia_voices)s,
+                %(custom_greetings)s, %(tts_pace)s, %(voice_notes)s, %(custom_greeting)s, NOW()
             )
             ON CONFLICT (id) DO UPDATE SET
                 default_language = EXCLUDED.default_language,
                 language_mode = EXCLUDED.language_mode,
                 enabled_languages = EXCLUDED.enabled_languages,
+                tts_provider = EXCLUDED.tts_provider,
                 tts_speaker = EXCLUDED.tts_speaker,
                 language_voices = EXCLUDED.language_voices,
+                cartesia_voices = EXCLUDED.cartesia_voices,
                 custom_greetings = EXCLUDED.custom_greetings,
                 tts_pace = EXCLUDED.tts_pace,
                 voice_notes = EXCLUDED.voice_notes,
@@ -241,6 +299,7 @@ async def update_agent_settings(
                 **merged,
                 "enabled_languages": Jsonb(merged["enabled_languages"]),
                 "language_voices": Jsonb(merged["language_voices"]),
+                "cartesia_voices": Jsonb(merged["cartesia_voices"]),
                 "custom_greetings": Jsonb(merged["custom_greetings"]),
             },
         )

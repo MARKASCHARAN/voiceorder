@@ -53,7 +53,7 @@ from app.telephony.audio import (
 )
 from app.telemetry_otel import OpenInferenceSpanKindValues, SpanAttributes, current_trace_id_hex, get_tracer
 from app.voice.stt import transcribe_audio
-from app.voice.tts import synthesize_speech
+from app.voice.tts import resolve_tts_routing, synthesize_speech
 
 logger = get_logger(__name__)
 tracer = get_tracer("voiceorder.telephony.exotel")
@@ -64,7 +64,12 @@ _BACKCHANNEL_PHRASES = {
     "hi-IN": "जी, एक सेकंड स्टॉक देख रहा हूँ।",
     "en-IN": "One second, checking stock.",
 }
-_BACKCHANNEL_CHUNKS_CACHE: dict[tuple[str, str, int], list[bytes]] = {}
+_BACKCHANNEL_CHUNKS_CACHE: dict[tuple[str, str, str, int], list[bytes]] = {}
+
+
+def clear_backchannel_cache() -> None:
+    """Clear cached Exotel PCM backchannel clips after voice/provider settings change."""
+    _BACKCHANNEL_CHUNKS_CACHE.clear()
 
 
 def _generate_hold_ringback_chunks(sample_rate: int) -> list[bytes]:
@@ -662,9 +667,18 @@ class _ExotelLiveRunner:
         self.playback_task = None
         self.playback_echo_until = 0.0
 
-    async def _get_backchannel_chunks(self, lang_code: str, speaker: str) -> list[bytes]:
+    async def _get_backchannel_chunks(
+        self,
+        lang_code: str,
+        speaker: str | None = None,
+        *,
+        tts_provider: str | None = None,
+        cartesia_voice_id: str | None = None,
+    ) -> list[bytes]:
         resolved_lang = lang_code if lang_code in _BACKCHANNEL_PHRASES else "hi-IN"
-        cache_key = (resolved_lang, speaker or "default", self.sample_rate)
+        resolved_provider = (tts_provider or "auto").strip().lower() or "auto"
+        voice_key = (cartesia_voice_id or "").strip() or (speaker or "default")
+        cache_key = (resolved_lang, resolved_provider, voice_key, self.sample_rate)
         if cache_key in _BACKCHANNEL_CHUNKS_CACHE:
             return _BACKCHANNEL_CHUNKS_CACHE[cache_key]
 
@@ -679,6 +693,8 @@ class _ExotelLiveRunner:
             speaker_override=speaker,
             pace=1.05,
             http_client=getattr(self.app.state, "voice_http_client", None),
+            tts_provider=resolved_provider,
+            cartesia_voice_id=cartesia_voice_id,
         )
         if not tts.ok or not tts.audio_base64:
             return []
@@ -735,8 +751,11 @@ class _ExotelLiveRunner:
         lang_code: str,
         speaker_override: str | None = None,
         pace: float = 1.0,
+        *,
+        tts_provider: str | None = None,
+        cartesia_voice_id: str | None = None,
     ) -> int:
-        """Synthesize reply via Sarvam bulbul:v4-flash, convert/resample to stream PCM, and send frames."""
+        """Synthesize reply via configured TTS (Cartesia Sonic / Sarvam fallback) and stream Exotel PCM frames."""
         settings: Settings = self.app.state.settings
         tts = await synthesize_speech(
             text=text,
@@ -747,6 +766,8 @@ class _ExotelLiveRunner:
             speaker_override=speaker_override,
             pace=pace,
             http_client=getattr(self.app.state, "voice_http_client", None),
+            tts_provider=tts_provider,
+            cartesia_voice_id=cartesia_voice_id,
         )
         if not tts.ok or not tts.audio_base64:
             logger.warning("exotel_tts_unavailable", call_id=str(self.call_id), error=tts.error)
@@ -848,11 +869,19 @@ class _ExotelLiveRunner:
                             {"role": "assistant", "text": esc_msg, "provider": "stt-escalation", "language": err_lang},
                         ],
                     )
+                    esc_route = await resolve_tts_routing(
+                        agent_cfg,
+                        err_lang,
+                        settings,
+                        http_client=getattr(self.app.state, "voice_http_client", None),
+                    )
                     await self.stream_tts_reply(
                         esc_msg,
                         err_lang,
-                        speaker_override=resolve_voice_for_lang(agent_cfg, err_lang),
+                        speaker_override=esc_route["speaker_override"],
                         pace=agent_cfg["tts_pace"],
+                        tts_provider=esc_route["tts_provider"],
+                        cartesia_voice_id=esc_route["cartesia_voice_id"],
                     )
                     bundle_after = await load_call_bundle(pool, self.call_id)
                     await self.app.state.ws_manager.broadcast(
@@ -877,11 +906,19 @@ class _ExotelLiveRunner:
                     err_msg = "Sorry, I couldn't hear that clearly—could you please say it once more?"
                 else:
                     err_msg = "माफ़ कीजिए, आवाज़ साफ़ नहीं आई। कृपया एक बार फिर से बोलिए?"
+                retry_route = await resolve_tts_routing(
+                    agent_cfg,
+                    err_lang,
+                    settings,
+                    http_client=getattr(self.app.state, "voice_http_client", None),
+                )
                 await self.stream_tts_reply(
                     err_msg,
                     err_lang,
-                    speaker_override=resolve_voice_for_lang(agent_cfg, err_lang),
+                    speaker_override=retry_route["speaker_override"],
                     pace=agent_cfg["tts_pace"],
+                    tts_provider=retry_route["tts_provider"],
+                    cartesia_voice_id=retry_route["cartesia_voice_id"],
                 )
                 return
 
@@ -907,11 +944,21 @@ class _ExotelLiveRunner:
                 if agent_cfg.get("language_mode") == "fixed" and agent_cfg.get("default_language") != "auto"
                 else detected_lang
             )
-            filler_voice = resolve_voice_for_lang(agent_cfg, filler_lang)
+            filler_route = await resolve_tts_routing(
+                agent_cfg,
+                filler_lang,
+                settings,
+                http_client=getattr(self.app.state, "voice_http_client", None),
+            )
 
             async def _delayed_backchannel() -> None:
                 await asyncio.sleep(0.65)
-                chunks = await self._get_backchannel_chunks(filler_lang, filler_voice)
+                chunks = await self._get_backchannel_chunks(
+                    filler_lang,
+                    filler_route["speaker_override"],
+                    tts_provider=filler_route["tts_provider"],
+                    cartesia_voice_id=filler_route["cartesia_voice_id"],
+                )
                 if chunks and not self.closing:
                     await self._stream_pcm_chunks(chunks, label="backchannel")
 
@@ -949,11 +996,19 @@ class _ExotelLiveRunner:
             else:
                 reply_lang = infer_text_language(agent_res["reply_text"], detected_lang)
 
+            reply_route = await resolve_tts_routing(
+                agent_cfg,
+                reply_lang,
+                settings,
+                http_client=getattr(self.app.state, "voice_http_client", None),
+            )
             tts_ms = await self.stream_tts_reply(
                 agent_res["reply_text"],
                 reply_lang,
-                speaker_override=resolve_voice_for_lang(agent_cfg, reply_lang),
+                speaker_override=reply_route["speaker_override"],
                 pace=agent_cfg["tts_pace"],
+                tts_provider=reply_route["tts_provider"],
+                cartesia_voice_id=reply_route["cartesia_voice_id"],
             )
             total_ms = int((time.perf_counter() - t0) * 1000)
 
@@ -1263,17 +1318,30 @@ async def exotel_agentstream_ws(websocket: WebSocket) -> None:
             span.set_attribute(SpanAttributes.SESSION_ID, str(call_id))
             span.set_attribute("exotel.sample_rate", sample_rate)
 
+            greeting_route = await resolve_tts_routing(
+                agent_cfg,
+                greeting_lang,
+                runner.app.state.settings,
+                http_client=getattr(runner.app.state, "voice_http_client", None),
+            )
             # Start greeting TTS asynchronously and pre-warm backchannel audio in parallel
             greeting_task = asyncio.create_task(
                 runner.stream_tts_reply(
                     greeting_text,
                     greeting_lang,
-                    speaker_override=greeting_voice,
+                    speaker_override=greeting_route["speaker_override"] or greeting_voice,
                     pace=agent_cfg["tts_pace"],
+                    tts_provider=greeting_route["tts_provider"],
+                    cartesia_voice_id=greeting_route["cartesia_voice_id"],
                 )
             )
             warmup_task = asyncio.create_task(
-                runner._get_backchannel_chunks(greeting_lang, greeting_voice)
+                runner._get_backchannel_chunks(
+                    greeting_lang,
+                    greeting_route["speaker_override"] or greeting_voice,
+                    tts_provider=greeting_route["tts_provider"],
+                    cartesia_voice_id=greeting_route["cartesia_voice_id"],
+                )
             )
             background_tasks.add(greeting_task)
             background_tasks.add(warmup_task)
@@ -1358,11 +1426,19 @@ async def exotel_agentstream_ws(websocket: WebSocket) -> None:
                                 hold_line = "I'm ringing the shopkeeper now with your order details — please stay on the line."
                             else:
                                 hold_line = "मैं अभी दुकानदार जी को आपकी जानकारी के साथ कॉल मिला रहा हूँ, लाइन पर रुकिए।"
+                            dtmf_route = await resolve_tts_routing(
+                                dtmf_cfg,
+                                dtmf_lang,
+                                runner.app.state.settings,
+                                http_client=getattr(runner.app.state, "voice_http_client", None),
+                            )
                             await runner.stream_tts_reply(
                                 hold_line,
                                 dtmf_lang,
-                                speaker_override=resolve_voice_for_lang(dtmf_cfg, dtmf_lang),
+                                speaker_override=dtmf_route["speaker_override"],
                                 pace=dtmf_cfg["tts_pace"],
+                                tts_provider=dtmf_route["tts_provider"],
+                                cartesia_voice_id=dtmf_route["cartesia_voice_id"],
                             )
                             if runner.playback_task:
                                 await runner.playback_task

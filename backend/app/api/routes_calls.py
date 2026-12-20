@@ -21,7 +21,6 @@ from app.api.call_store import (
     infer_text_language,
     load_call_bundle,
     resolve_stt_language_hint,
-    resolve_voice_for_lang,
 )
 from app.api.schemas import (
     CallbackRequestCreate,
@@ -36,7 +35,7 @@ from app.db.seed import get_stt_keyterms
 from app.logging_setup import get_logger
 from app.telemetry_otel import OpenInferenceSpanKindValues, SpanAttributes, current_trace_id_hex, get_tracer
 from app.voice.stt import transcribe_audio
-from app.voice.tts import synthesize_speech
+from app.voice.tts import resolve_tts_routing, synthesize_speech
 
 logger = get_logger(__name__)
 tracer = get_tracer("voiceorder.api.calls")
@@ -200,14 +199,23 @@ async def start_call(body: CreateCallRequest, request: Request) -> dict[str, Any
             call_id,
             [{"role": "assistant", "text": greeting, "language": greeting_lang, "provider": "greeting"}],
         )
+        voice_client = getattr(request.app.state, "voice_http_client", None)
+        tts_route = await resolve_tts_routing(
+            agent_cfg,
+            greeting_lang,
+            request.app.state.settings,
+            http_client=voice_client,
+        )
         tts = await synthesize_speech(
             text=greeting,
             preferred_lang=greeting_lang,
             settings=request.app.state.settings,
             call_id=str(call_id),
-            speaker_override=resolve_voice_for_lang(agent_cfg, greeting_lang),
+            speaker_override=tts_route["speaker_override"],
             pace=agent_cfg["tts_pace"],
-            http_client=getattr(request.app.state, "voice_http_client", None),
+            http_client=voice_client,
+            tts_provider=tts_route["tts_provider"],
+            cartesia_voice_id=tts_route["cartesia_voice_id"],
         )
         bundle = await load_call_bundle(pool, call_id)
         return {
@@ -315,14 +323,23 @@ async def _execute_agent_and_tts_turn(
     else:
         reply_lang = infer_text_language(agent_res["reply_text"], turn_lang)
 
+    voice_client = getattr(request.app.state, "voice_http_client", None)
+    tts_route = await resolve_tts_routing(
+        agent_cfg,
+        reply_lang,
+        settings,
+        http_client=voice_client,
+    )
     tts = await synthesize_speech(
         text=agent_res["reply_text"],
         preferred_lang=reply_lang,
         settings=settings,
         call_id=str(call_id),
-        speaker_override=resolve_voice_for_lang(agent_cfg, reply_lang),
+        speaker_override=tts_route["speaker_override"],
         pace=agent_cfg["tts_pace"],
-        http_client=getattr(request.app.state, "voice_http_client", None),
+        http_client=voice_client,
+        tts_provider=tts_route["tts_provider"],
+        cartesia_voice_id=tts_route["cartesia_voice_id"],
     )
 
     total_ms = int((time.perf_counter() - turn_t0) * 1000) + stt_ms
@@ -514,14 +531,23 @@ async def submit_audio_turn(
                             {"role": "assistant", "text": reply_text, "provider": "stt-escalation"},
                         ],
                     )
+                    voice_client = getattr(request.app.state, "voice_http_client", None)
+                    tts_route = await resolve_tts_routing(
+                        agent_cfg,
+                        session_lang,
+                        settings,
+                        http_client=voice_client,
+                    )
                     tts = await synthesize_speech(
                         text=reply_text,
                         preferred_lang=session_lang,
                         settings=settings,
                         call_id=str(call_id),
-                        speaker_override=resolve_voice_for_lang(agent_cfg, session_lang),
+                        speaker_override=tts_route["speaker_override"],
                         pace=agent_cfg["tts_pace"],
-                        http_client=getattr(request.app.state, "voice_http_client", None),
+                        http_client=voice_client,
+                        tts_provider=tts_route["tts_provider"],
+                        cartesia_voice_id=tts_route["cartesia_voice_id"],
                     )
                     bundle_after = await load_call_bundle(pool, call_id)
                     await request.app.state.ws_manager.broadcast(str(call_id), {"type": "session_update", "data": bundle_after})
@@ -553,14 +579,23 @@ async def submit_audio_turn(
                     reply_text = "Sorry, I couldn't hear that clearly. Could you repeat once, or type below?"
                 else:
                     reply_text = "माफ़ कीजिए, आवाज़ साफ़ नहीं आई। कृपया एक बार फिर से बोलें, या नीचे टाइप करें।"
+                voice_client = getattr(request.app.state, "voice_http_client", None)
+                tts_route = await resolve_tts_routing(
+                    agent_cfg,
+                    session_lang,
+                    settings,
+                    http_client=voice_client,
+                )
                 tts = await synthesize_speech(
                     text=reply_text,
                     preferred_lang=session_lang,
                     settings=settings,
                     call_id=str(call_id),
-                    speaker_override=resolve_voice_for_lang(agent_cfg, session_lang),
+                    speaker_override=tts_route["speaker_override"],
                     pace=agent_cfg["tts_pace"],
-                    http_client=getattr(request.app.state, "voice_http_client", None),
+                    http_client=voice_client,
+                    tts_provider=tts_route["tts_provider"],
+                    cartesia_voice_id=tts_route["cartesia_voice_id"],
                 )
                 return TurnResponse(
                     call_id=str(call_id),

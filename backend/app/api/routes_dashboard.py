@@ -13,14 +13,14 @@ from app.api.call_store import (
     SUPPORTED_LANGUAGES,
     get_agent_settings,
     load_call_bundle,
-    resolve_voice_for_lang,
     update_agent_settings,
 )
 from app.api.routes_calls import _rate_check
 from app.api.schemas import AgentSettingsUpdateRequest, HandoffActionRequest, VoicePreviewRequest
 from app.db.pool import call_scoped_transaction, dashboard_scoped_transaction, format_paise_inr
 from app.telemetry_otel import OpenInferenceSpanKindValues, SpanAttributes, current_trace_id_hex, get_tracer
-from app.voice.tts import synthesize_speech
+from app.voice.cartesia import list_cartesia_voices
+from app.voice.tts import resolve_tts_routing, synthesize_speech
 
 tracer = get_tracer("voiceorder.api.dashboard")
 
@@ -446,15 +446,22 @@ _SAMPLE_PHRASES = {
 @agent_router.get("/settings", dependencies=[Depends(_rate_check)])
 async def read_agent_settings(request: Request) -> dict[str, Any]:
     cfg = await get_agent_settings(request.app.state.db_pool)
+    cartesia = await list_cartesia_voices(
+        request.app.state.settings,
+        http_client=getattr(request.app.state, "voice_http_client", None),
+    )
     return {
         "settings": cfg,
         "languages": SUPPORTED_LANGUAGES,
         "voices": CURATED_BULBUL_V4_VOICES,
+        "cartesia": cartesia,
     }
 
 
 @agent_router.put("/settings", dependencies=[Depends(_rate_check)])
 async def save_agent_settings(body: AgentSettingsUpdateRequest, request: Request) -> dict[str, Any]:
+    from app.telephony.exotel_adapter import clear_backchannel_cache
+
     cfg = await update_agent_settings(
         request.app.state.db_pool,
         default_language=body.default_language,
@@ -466,12 +473,29 @@ async def save_agent_settings(body: AgentSettingsUpdateRequest, request: Request
         custom_greeting=body.custom_greeting,
         language_voices=body.language_voices,
         custom_greetings=body.custom_greetings,
+        tts_provider=body.tts_provider,
+        cartesia_voices=body.cartesia_voices,
+    )
+    clear_backchannel_cache()
+    cartesia = await list_cartesia_voices(
+        request.app.state.settings,
+        http_client=getattr(request.app.state, "voice_http_client", None),
     )
     return {
         "settings": cfg,
         "languages": SUPPORTED_LANGUAGES,
         "voices": CURATED_BULBUL_V4_VOICES,
+        "cartesia": cartesia,
     }
+
+
+@agent_router.get("/cartesia-voices", dependencies=[Depends(_rate_check)])
+async def get_cartesia_voices(request: Request, refresh: bool = False) -> dict[str, Any]:
+    return await list_cartesia_voices(
+        request.app.state.settings,
+        http_client=getattr(request.app.state, "voice_http_client", None),
+        force_refresh=refresh,
+    )
 
 
 @agent_router.post("/voice-preview", dependencies=[Depends(_rate_check)])
@@ -479,7 +503,11 @@ async def preview_agent_voice(body: VoicePreviewRequest, request: Request) -> di
     cfg = await get_agent_settings(request.app.state.db_pool)
     lang = body.language_code if body.language_code in ("te-IN", "hi-IN", "en-IN") else "hi-IN"
     sample = (body.text or "").strip() or _SAMPLE_PHRASES.get(lang, _SAMPLE_PHRASES["en-IN"])
-    speaker = (body.tts_speaker or "").strip() or resolve_voice_for_lang(cfg, lang)
+    voice_client = getattr(request.app.state, "voice_http_client", None)
+    route = await resolve_tts_routing(cfg, lang, request.app.state.settings, http_client=voice_client)
+    speaker = (body.tts_speaker or "").strip() or route["speaker_override"]
+    tts_provider = (body.tts_provider or "").strip().lower() or route["tts_provider"]
+    cartesia_voice_id = (body.cartesia_voice_id or "").strip() or route["cartesia_voice_id"]
     tts = await synthesize_speech(
         text=sample,
         preferred_lang=lang,
@@ -487,7 +515,9 @@ async def preview_agent_voice(body: VoicePreviewRequest, request: Request) -> di
         call_id="voice-preview",
         speaker_override=speaker,
         pace=body.tts_pace,
-        http_client=getattr(request.app.state, "voice_http_client", None),
+        http_client=voice_client,
+        tts_provider=tts_provider,
+        cartesia_voice_id=cartesia_voice_id,
     )
     return {
         "ok": tts.ok,
