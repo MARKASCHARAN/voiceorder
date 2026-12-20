@@ -133,15 +133,36 @@ export interface TelephonyStatus {
   status_callback_url: string;
 }
 
+export type TtsProviderMode = "auto" | "cartesia" | "sarvam";
+
+export interface CartesiaVoiceOption {
+  id: string;
+  name: string;
+  description: string;
+  language: string;
+  gender: string;
+  is_featured: boolean;
+}
+
+export interface CartesiaCatalog {
+  configured: boolean;
+  voices: CartesiaVoiceOption[];
+  voices_by_lang: Record<string, CartesiaVoiceOption[]>;
+  recommended_defaults: Record<string, string>;
+  error?: string | null;
+}
+
 export interface AgentSettings {
   default_language: string;
   language_mode: "auto_mirror" | "fixed";
   enabled_languages: string[];
+  tts_provider?: TtsProviderMode;
   tts_speaker: string;
   tts_pace: number;
   voice_notes: string;
   custom_greeting: string;
   language_voices?: Record<string, string>;
+  cartesia_voices?: Record<string, string>;
   custom_greetings?: Record<string, string>;
 }
 
@@ -160,6 +181,7 @@ export interface AgentSettingsResponse {
   settings: AgentSettings;
   languages: LanguageOption[];
   voices: VoiceOption[];
+  cartesia?: CartesiaCatalog;
 }
 
 export interface ToolTrace {

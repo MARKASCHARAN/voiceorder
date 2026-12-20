@@ -2,6 +2,7 @@ import type {
   AgentSettings,
   AgentSettingsResponse,
   CallBundle,
+  CartesiaCatalog,
   DashboardOverview,
   Product,
   Retailer,
@@ -175,12 +176,26 @@ export async function updateAgentSettings(
   });
 }
 
+export async function syncCartesiaVoices(refresh = true): Promise<CartesiaCatalog> {
+  return apiFetch<CartesiaCatalog>(
+    `/api/agent/cartesia-voices?refresh=${refresh ? "true" : "false"}`
+  );
+}
+
 export async function previewAgentVoice(payload: {
   language_code: string;
   tts_speaker: string;
   tts_pace: number;
+  tts_provider?: string;
+  cartesia_voice_id?: string;
   text?: string;
-}): Promise<{ ok: boolean; audio_base64: string | null; text: string; error?: string | null }> {
+}): Promise<{
+  ok: boolean;
+  audio_base64: string | null;
+  text: string;
+  tts_provider?: string;
+  error?: string | null;
+}> {
   return apiFetch("/api/agent/voice-preview", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
