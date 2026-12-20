@@ -340,14 +340,30 @@ async def test_agent_settings_three_languages_only_and_end_call_tool(db_pool, ac
         assert c_new["greeting_text"] == "Hello! Ready for today's wholesale order?"
 
     # Verify end_call tool marks session completed cleanly & abandons open draft
-    await update_draft_item(ctx, sugar["matches"][0]["product_id"], 1)
-    end_res = await end_call_tool(ctx, reason="caller_requested_hangup")
-    assert end_res["ok"] is True and end_res["status"] == "completed"
-    async with db_pool.connection() as conn:
-        row = await (await conn.execute("SELECT status FROM call_sessions WHERE id = %s", (active_call_id,))).fetchone()
-        assert row["status"] == "completed"
-        ord_row = await (await conn.execute("SELECT status FROM orders WHERE call_id = %s", (active_call_id,))).fetchone()
-        assert ord_row["status"] == "abandoned"
+    try:
+        await update_draft_item(ctx, sugar["matches"][0]["product_id"], 1)
+        end_res = await end_call_tool(ctx, reason="caller_requested_hangup")
+        assert end_res["ok"] is True and end_res["status"] == "completed"
+        async with db_pool.connection() as conn:
+            row = await (await conn.execute("SELECT status FROM call_sessions WHERE id = %s", (active_call_id,))).fetchone()
+            assert row["status"] == "completed"
+            ord_row = await (await conn.execute("SELECT status FROM orders WHERE call_id = %s", (active_call_id,))).fetchone()
+            assert ord_row["status"] == "abandoned"
+    finally:
+        async with db_pool.connection() as conn:
+            await conn.execute(
+                """
+                UPDATE agent_settings
+                SET default_language = 'auto',
+                    language_mode = 'auto_mirror',
+                    enabled_languages = '["te-IN", "hi-IN", "en-IN"]'::jsonb,
+                    custom_greetings = '{}'::jsonb,
+                    custom_greeting = '',
+                    voice_notes = '',
+                    tts_pace = 1.0
+                WHERE id = 1
+                """
+            )
 
 
 @pytest.mark.asyncio
@@ -357,12 +373,12 @@ async def test_enabled_languages_stt_hint_speech_cleanup_and_retailer_language(d
     assert "*" not in cleaned
     assert cleaned == "नमस्ते!, 2 Surf Excel 1kg, ₹276 total"
 
-    # 2. STT language anchoring across Telugu, Hindi/Hinglish & English codemix
-    assert resolve_stt_language_hint({"default_language": "auto", "enabled_languages": ["hi-IN", "en-IN"]}) == "hi-IN"
-    assert resolve_stt_language_hint({"default_language": "auto", "enabled_languages": ["te-IN", "hi-IN", "en-IN"]}, "te-IN") == "te-IN"
-    assert resolve_stt_language_hint({"default_language": "auto", "enabled_languages": ["en-IN"]}) == "en-IN"
-    assert resolve_stt_language_hint({"default_language": "en-IN", "enabled_languages": ["hi-IN", "en-IN"]}) == "en-IN"
-    assert resolve_stt_language_hint({"default_language": "hi-IN", "enabled_languages": ["hi-IN", "en-IN"]}, "en-IN") == "hi-IN"
+    # 2. STT language anchoring: multi-language auto_mirror stays 'unknown' (no lock to retailer te-IN)
+    assert resolve_stt_language_hint({"default_language": "auto", "language_mode": "auto_mirror", "enabled_languages": ["hi-IN", "en-IN"]}) == "hi-IN"
+    assert resolve_stt_language_hint({"default_language": "auto", "language_mode": "auto_mirror", "enabled_languages": ["te-IN", "hi-IN", "en-IN"]}, "te-IN") == "unknown"
+    assert resolve_stt_language_hint({"default_language": "auto", "language_mode": "auto_mirror", "enabled_languages": ["en-IN"]}) == "en-IN"
+    assert resolve_stt_language_hint({"default_language": "en-IN", "language_mode": "fixed", "enabled_languages": ["hi-IN", "en-IN"]}) == "en-IN"
+    assert resolve_stt_language_hint({"default_language": "hi-IN", "language_mode": "fixed", "enabled_languages": ["hi-IN", "en-IN"]}, "en-IN") == "hi-IN"
 
     # 3. Wideband 16 kHz adaptive VAD defaults
     vad = EnergyVAD()
@@ -1537,3 +1553,101 @@ async def test_sarvam_stt_strips_codec_parameters_from_browser_mime(test_setting
     assert res.ok is True
     assert res.transcript == "2 Surf Excel 1kg"
     assert seen_content_types == ["audio/webm"]
+
+
+
+@pytest.mark.asyncio
+async def test_session_fbb3a656_stt_unknown_phonetic_categories_prefix_and_groq_400_retry(db_pool, active_call_id, test_settings):
+    from openai import APIStatusError
+    from app.agent.graph import _strip_language_label_prefix
+    from app.agent.prompts import SYSTEM_PROMPT
+    from app.agent.tools import list_categories
+
+    # 1. Phonetic Hindi written in Telugu script is recognized as Hindi, while genuine Telugu stays te-IN
+    assert (
+        infer_text_language(
+            "అగర్ తుజే హిందీ ఆతా హై తో మేరా సాత్ హిందీ మే హియే బాత్ కర్నా. ముజే Red Label చయే."
+        )
+        == "hi-IN"
+    )
+    assert infer_text_language("ఆహ్, ఆర్ క్యా క్యా products హే ఆప్కే పాస్?") == "hi-IN"
+    assert infer_text_language("రెండు Amul Taaza 1L ప్యాకెట్లు పంపండి") == "te-IN"
+
+    # 2. Auto-mirror multi-language STT never locks onto retailer.preferred_lang
+    assert (
+        resolve_stt_language_hint(
+            {"default_language": "auto", "language_mode": "auto_mirror", "enabled_languages": ["te-IN", "hi-IN", "en-IN"]},
+            "te-IN",
+        )
+        == "unknown"
+    )
+
+    # 3. Literal language-label prefixes stripped and textbook stiff phrases absent from prompt
+    assert _strip_language_label_prefix("తెలుగు: Amul Taaza 1L stock లో ఉంది") == "Amul Taaza 1L stock లో ఉంది"
+    assert _strip_language_label_prefix("हिन्दी: Order confirm हो गया") == "Order confirm हो गया"
+    assert "उपलब्ध है" in SYSTEM_PROMPT and "stock में है" in SYSTEM_PROMPT
+    assert "తెలుగు:" in SYSTEM_PROMPT  # Explicit prohibition rule
+
+    # 4. list_categories + search_catalogue overview return categories/counts only (never dump hallucination-prone unlabeled SKU lists)
+    ctx = ToolContext(pool=db_pool, call_id=active_call_id)
+    cats = await list_categories(ctx)
+    assert cats["ok"] is True
+    assert "Cooking Oil" in cats["categories"]
+    assert all("sku_count" in item and "in_stock_count" in item for item in cats["category_counts"])
+
+    ov = await search_catalogue(ctx, "all")
+    assert ov["ok"] is True and ov["is_overview"] is True
+    assert ov["matches"] == []
+    assert "categories_summary" not in ov
+
+    # 5. Groq HTTP 400 Harmony '<|channel|>commentary' error retries once on Groq cleanly instead of failing over
+    groq_seen_kwargs: list[dict] = []
+
+    async def groq_handler(**kwargs):
+        groq_seen_kwargs.append(kwargs)
+        if len(groq_seen_kwargs) == 1:
+            req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+            resp = httpx.Response(
+                400,
+                request=req,
+                json={"error": {"message": "Tool call validation failed: attempted to call tool 'update_draft_item<|channel|>commentary' which was not in request.tools"}},
+            )
+            raise APIStatusError(
+                "Error code: 400 - Tool call validation failed: attempted to call tool 'update_draft_item<|channel|>commentary'",
+                response=resp,
+                body=None,
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Red Label ₹135 का है, 1 packet stock में है। कितने packet add करूँ?", tool_calls=None))],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+        )
+
+    gemini_called = False
+
+    async def gemini_handler(**kwargs):
+        nonlocal gemini_called
+        gemini_called = True
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="fallback", tool_calls=None))],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+
+    router = MultiProviderLLMRouter(
+        test_settings,
+        clients={
+            "groq": SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=groq_handler))),
+            "gemini": SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=gemini_handler))),
+        },
+    )
+    res = await router.complete(
+        call_id="fbb-groq-retry-1",
+        messages=[{"role": "user", "content": "Red Label chahiye"}],
+        tools=TOOL_SCHEMAS,
+    )
+    assert res.provider == "groq"
+    assert gemini_called is False
+    assert len(res.fallback_events) == 0
+    assert len(groq_seen_kwargs) == 2
+    assert groq_seen_kwargs[0].get("reasoning_effort") == "low"
+    assert groq_seen_kwargs[1].get("temperature") == 0.0
+    assert groq_seen_kwargs[1].get("parallel_tool_calls") is False
