@@ -1303,3 +1303,200 @@ async def test_production_hardening_guards_parallel_tools_dedup_locks_and_auth(d
                 assert by_type.get(req_ev), f"Expected non-null trace_id for {req_ev}"
         finally:
             rc_mod.tracer, rd_mod.tracer, exo_mod.tracer = orig_rc_tr, orig_rd_tr, orig_exo_tr
+
+
+
+@pytest.mark.asyncio
+async def test_cartesia_voices_discovery_and_synthesis_fallback(test_settings):
+    from app.voice.cartesia import clear_cartesia_voice_cache, list_cartesia_voices
+    from app.voice.tts import synthesize_speech
+
+    clear_cartesia_voice_cache()
+    cart_settings = test_settings.model_copy(
+        update={
+            "tts_provider": "auto",
+            "cartesia_api_key": "test-cartesia-key",
+            "cartesia_tts_model": "sonic-3.6",
+            "cartesia_api_version": "2026-08-14",
+            "sarvam_api_key": "test-sarvam-key",
+        }
+    )
+
+    sample_voices = [
+        {"id": "uuid-pierre", "name": "Pierre", "language": "fr", "gender": "male", "is_featured": True},
+        {"id": "uuid-charan", "name": "Charan", "description": "Clear Concierge", "language": "te", "gender": "male", "is_featured": True},
+        {"id": "uuid-sindhu", "name": "Sindhu", "description": "Conversational Partner", "language": "te", "gender": "female", "is_featured": True},
+        {"id": "uuid-sagar", "name": "Sagar", "description": "Helpful Friend", "language": "en", "gender": "male", "is_featured": True},
+        {"id": "uuid-rohan", "name": "Rohan", "description": "Steady Communicator", "language": "hi", "gender": "male", "is_featured": True},
+    ]
+
+    captured_tts_payloads: list[dict] = []
+    fake_wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+    sarvam_b64 = base64.b64encode(fake_wav).decode("ascii")
+    cartesia_should_fail = {"flag": False}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "api.cartesia.ai" and req.url.path == "/voices":
+            assert req.headers.get("authorization") == "Bearer test-cartesia-key"
+            assert req.headers.get("cartesia-version") == "2026-08-14"
+            return httpx.Response(200, json={"data": sample_voices, "has_more": False})
+        if req.url.host == "api.cartesia.ai" and req.url.path == "/tts/bytes":
+            captured_tts_payloads.append(json.loads(req.content.decode("utf-8")))
+            if cartesia_should_fail["flag"]:
+                return httpx.Response(500, json={"error": "upstream error"})
+            return httpx.Response(200, content=fake_wav, headers={"Content-Type": "audio/wav"})
+        if req.url.host == "api.sarvam.ai":
+            return httpx.Response(200, json={"audios": [sarvam_b64]})
+        raise AssertionError(f"Unexpected URL: {req.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+        catalog = await list_cartesia_voices(cart_settings, http_client=mock_client, force_refresh=True)
+        assert catalog["configured"] is True
+        ids = {v["id"] for v in catalog["voices"]}
+        assert "uuid-pierre" not in ids
+        assert {"uuid-charan", "uuid-sindhu", "uuid-rohan", "uuid-sagar"}.issubset(ids)
+        assert catalog["recommended_defaults"]["te-IN"] == "uuid-sindhu"
+        assert catalog["recommended_defaults"]["hi-IN"] == "uuid-rohan"
+
+        tts_ok = await synthesize_speech(
+            text="నమస్కారం, మీకు ఈరోజు ఏమి పంపాలి?",
+            preferred_lang="te-IN",
+            settings=cart_settings,
+            call_id="cart-test-1",
+            speech_sample_rate=16000,
+            pace=2.0,
+            http_client=mock_client,
+            tts_provider="auto",
+            cartesia_voice_id="uuid-sindhu",
+        )
+        assert tts_ok.ok is True
+        assert tts_ok.provider == "cartesia:sonic-3.6"
+        assert tts_ok.audio_base64 == sarvam_b64
+        payload = captured_tts_payloads[-1]
+        assert payload["model_id"] == "sonic-3.6"
+        assert payload["language"] == "te"
+        assert payload["voice"] == {"mode": "id", "id": "uuid-sindhu"}
+        assert payload["output_format"] == {"container": "wav", "encoding": "pcm_s16le", "sample_rate": 16000}
+        assert payload["generation_config"]["speed"] == 1.5
+
+        cartesia_should_fail["flag"] = True
+        tts_fallback = await synthesize_speech(
+            text="नमस्ते, दो पैकेट चाहिए।",
+            preferred_lang="hi-IN",
+            settings=cart_settings,
+            call_id="cart-test-2",
+            http_client=mock_client,
+            tts_provider="cartesia",
+            cartesia_voice_id="uuid-rohan",
+        )
+        assert tts_fallback.ok is True
+        assert tts_fallback.provider == cart_settings.sarvam_tts_model
+        assert tts_fallback.audio_base64 == sarvam_b64
+
+    clear_cartesia_voice_cache()
+
+
+@pytest.mark.asyncio
+async def test_cartesia_agent_settings_api_and_backchannel_cache(db_pool, test_settings):
+    from app.api.call_store import get_agent_settings
+    from app.api.rate_limit import InMemoryRateLimiter
+    from app.api.routes_dashboard import agent_router
+    from app.telephony.exotel_adapter import _BACKCHANNEL_CHUNKS_CACHE, clear_backchannel_cache
+    from app.voice.cartesia import clear_cartesia_voice_cache
+    from app.voice.tts import resolve_tts_routing
+
+    clear_cartesia_voice_cache()
+    clear_backchannel_cache()
+    _BACKCHANNEL_CHUNKS_CACHE[("te-IN", "auto", "stale-key", 8000)] = [b"\x00\x01"]
+
+    fake_wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+    voices_data = [
+        {"id": "uuid-charan", "name": "Charan", "language": "te", "gender": "male", "is_featured": True},
+        {"id": "uuid-rohan", "name": "Rohan", "language": "hi", "gender": "male", "is_featured": True},
+        {"id": "uuid-sagar", "name": "Sagar", "language": "en", "gender": "male", "is_featured": True},
+    ]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/voices":
+            return httpx.Response(200, json={"data": voices_data})
+        if req.url.path == "/tts/bytes":
+            body = json.loads(req.content.decode("utf-8"))
+            assert body["voice"]["id"] == "uuid-charan"
+            return httpx.Response(200, content=fake_wav, headers={"Content-Type": "audio/wav"})
+        raise AssertionError(f"Unexpected request {req.url}")
+
+    api_settings = test_settings.model_copy(
+        update={
+            "tts_provider": "auto",
+            "cartesia_api_key": "test-cartesia-key",
+            "cartesia_tts_model": "sonic-3.6",
+        }
+    )
+
+    app = FastAPI()
+    app.include_router(agent_router)
+    app.state.db_pool = db_pool
+    app.state.settings = api_settings
+    app.state.rate_limiter = InMemoryRateLimiter()
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+            app.state.voice_http_client = mock_client
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as ac:
+                initial = await ac.get("/api/agent/settings")
+                assert initial.status_code == 200
+                initial_json = initial.json()
+                assert initial_json["cartesia"]["configured"] is True
+                assert len(initial_json["cartesia"]["voices"]) == 3
+
+                updated = await ac.put(
+                    "/api/agent/settings",
+                    json={
+                        "default_language": "auto",
+                        "language_mode": "auto_mirror",
+                        "enabled_languages": ["te-IN", "hi-IN", "en-IN"],
+                        "tts_provider": "cartesia",
+                        "tts_speaker": "shubh_enhi_ads",
+                        "tts_pace": 1.0,
+                        "voice_notes": "Keep Cartesia voice crisp",
+                        "custom_greeting": "",
+                        "language_voices": {"te-IN": "kavitha_te_conversation", "hi-IN": "shubh_enhi_ads", "en-IN": "ishita_en_customer"},
+                        "cartesia_voices": {"te-IN": "uuid-charan", "hi-IN": "uuid-rohan", "en-IN": "uuid-sagar"},
+                        "custom_greetings": {"te-IN": "", "hi-IN": "", "en-IN": ""},
+                    },
+                )
+                assert updated.status_code == 200
+                assert len(_BACKCHANNEL_CHUNKS_CACHE) == 0
+
+                saved_cfg = await get_agent_settings(db_pool)
+                assert saved_cfg["tts_provider"] == "cartesia"
+                assert saved_cfg["cartesia_voices"]["te-IN"] == "uuid-charan"
+
+                route = await resolve_tts_routing(saved_cfg, "hi-IN", api_settings, http_client=mock_client)
+                assert route["tts_provider"] == "cartesia"
+                assert route["cartesia_voice_id"] == "uuid-rohan"
+
+                refreshed = await ac.get("/api/agent/cartesia-voices?refresh=true")
+                assert refreshed.status_code == 200 and refreshed.json()["configured"] is True
+
+                preview = await ac.post(
+                    "/api/agent/voice-preview",
+                    json={"language_code": "te-IN", "tts_speaker": "kavitha_te_conversation", "tts_pace": 1.0},
+                )
+                assert preview.status_code == 200
+                pjson = preview.json()
+                assert pjson["ok"] is True
+                assert pjson["tts_provider"] == "cartesia:sonic-3.6"
+
+                # Unconfigured Cartesia key gracefully returns configured=False
+                app.state.settings = api_settings.model_copy(update={"cartesia_api_key": ""})
+                clear_cartesia_voice_cache()
+                unconf = await ac.get("/api/agent/cartesia-voices")
+                assert unconf.status_code == 200 and unconf.json()["configured"] is False
+    finally:
+        async with db_pool.connection() as conn:
+            await conn.execute(
+                "UPDATE agent_settings SET tts_provider = 'auto', cartesia_voices = '{}'::jsonb WHERE id = 1"
+            )
+        clear_cartesia_voice_cache()
+        clear_backchannel_cache()
