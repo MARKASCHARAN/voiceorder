@@ -42,9 +42,33 @@ def _strip_language_label_prefix(reply_text: str) -> str:
 
 def _format_count_unit_local(count_unit: str, lang: str) -> str:
     if lang == "te-IN":
-        return {"packet": "ప్యాకెట్", "pack": "ప్యాక్", "case": "కేస్"}.get(count_unit, count_unit)
+        return {
+            "strip": "స్ట్రిప్",
+            "sachet": "సాచెట్",
+            "bottle": "బాటిల్",
+            "can": "క్యాన్",
+            "box": "బాక్స్",
+            "jar": "జార్",
+            "tube": "ట్యూబ్",
+            "unit": "యూనిట్",
+            "packet": "ప్యాకెట్",
+            "pack": "ప్యాక్",
+            "case": "కేస్",
+        }.get(count_unit, count_unit)
     if lang == "hi-IN":
-        return {"packet": "पैकेट", "pack": "पैक", "case": "केस"}.get(count_unit, count_unit)
+        return {
+            "strip": "स्ट्रिप",
+            "sachet": "सैशे",
+            "bottle": "बोतल",
+            "can": "कैन",
+            "box": "बॉक्स",
+            "jar": "जार",
+            "tube": "ट्यूब",
+            "unit": "यूनिट",
+            "packet": "पैकेट",
+            "pack": "पैक",
+            "case": "केस",
+        }.get(count_unit, count_unit)
     return count_unit
 
 
@@ -110,9 +134,9 @@ def _enforce_authoritative_confirmation_reply(
     has_wrong_rupee = any(val not in allowed_rupee_vals for val in rupee_mentions)
     missing_total = not bool(re.search(rf"(?<!\d){expected_rupees}(?!\d)", clean_no_commas))
 
-    # Strip order numbers (#12), currency values (₹136), and unit sizes (500g/1L/1kg) before verifying counts
+    # Strip order numbers (#12), currency values (₹136), and pharma strengths/pack descriptors (not bare item counts!)
     qty_scan_text = re.sub(
-        r"#\s*\d+|₹\s*\d+|\b\d+(?:\.\d+)?\s*(?:g|gm|gms|kg|ml|l|ltr)\b",
+        r"#\s*\d+|₹\s*\d+|\b(?:Dolo\s+\d+|MT-\d+)\b|\b\d+(?:\.\d+)?\s*(?:mg|ml|g|gm|gms|kg|l|ltr|%|tabs?|caps?|lozenges?|strips?/box|s)\b",
         " ",
         clean_no_commas,
         flags=re.IGNORECASE,
@@ -133,10 +157,10 @@ def _enforce_authoritative_confirmation_reply(
     ]
     joined = ", ".join(item_strs)
     if lang == "te-IN":
-        return f"ఆర్డర్ #{order_id} కన్ఫర్మ్ అయింది — {joined}, మొత్తం {expected_inr}. WhatsApp లో రసీద్ పంపుతాము. ధన్యవాదాలు!"
+        return f"Order #{order_id} confirm అయింది — {joined}, total {expected_inr} PTR. WhatsApp లో slip పంపుతాము. ధన్యవాదాలు!"
     if lang == "hi-IN":
-        return f"ऑर्डर #{order_id} कन्फर्म हो गया — {joined}, कुल {expected_inr}। व्हाट्सएप पर रसीद भेज रहे हैं। धन्यवाद!"
-    return f"Order #{order_id} confirmed — {joined}, total {expected_inr}. We'll send the receipt on WhatsApp. Thanks!"
+        return f"Order #{order_id} confirm हो गया — {joined}, total {expected_inr} PTR। WhatsApp पर order slip भेज रहे हैं। धन्यवाद!"
+    return f"Order #{order_id} confirmed — {joined}, total {expected_inr} PTR. We'll send the slip on WhatsApp. Thanks!"
 
 
 def _format_draft_fallback_reply(draft: dict[str, Any], lang: str) -> str:

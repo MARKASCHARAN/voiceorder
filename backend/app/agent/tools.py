@@ -20,12 +20,16 @@ def _product_label(row: dict[str, Any]) -> str:
 
 
 def _count_unit_for_product(row: dict[str, Any]) -> str:
-    """Return singular spoken count unit ('packet', 'pack', or 'case') so quantities are never misspoken as 'kg'."""
+    """Return singular spoken count unit ('strip', 'sachet', 'bottle', 'box', 'pack', etc.) so quantities are never misspoken."""
+    explicit = (row.get("count_unit") or row.get("product_count_unit") or "").strip().lower()
+    if explicit:
+        return explicit
     unit_lower = (row.get("unit") or row.get("product_unit") or "").lower()
-    if "case" in unit_lower:
-        return "case"
+    for token in ("strip", "sachet", "bottle", "tube", "can", "jar", "box", "case", "unit"):
+        if token in unit_lower:
+            return token
     cat_lower = (row.get("category") or row.get("product_category") or "").lower()
-    if cat_lower in ("dairy", "biscuits", "instant food", "beverages") or "1l" in unit_lower:
+    if "dairy" in cat_lower or "1l" in unit_lower:
         return "packet"
     return "pack"
 
@@ -42,15 +46,25 @@ _PACKAGING_NOISE_TOKENS = {
     "packs",
     "pkt",
     "pkts",
-    "box",
-    "boxes",
+    "strip",
+    "strips",
+    "sachet",
+    "sachets",
+    "tube",
+    "tubes",
+    "can",
+    "cans",
+    "jar",
+    "jars",
+    "unit",
+    "units",
+    "tabs",
+    "caps",
     "dabba",
     "dabbe",
     "piece",
     "pieces",
     "pcs",
-    "bottle",
-    "bottles",
     "pouch",
     "pouches",
 }
@@ -191,7 +205,9 @@ async def _fetch_order_snapshot(conn: Any, order_id: int, call_id: uuid.UUID | N
             await conn.execute(
                 """
                 SELECT oi.product_id, oi.product_label, oi.quantity, oi.unit_price_paise,
-                       p.stock AS current_stock, p.is_active, p.unit AS product_unit, p.category AS product_category
+                       p.stock AS current_stock, p.is_active, p.unit AS product_unit,
+                       p.count_unit AS product_count_unit, p.category AS product_category,
+                       p.mrp_paise, p.gst_pct, p.schedule_type, p.units_per_box, p.batch_no, p.expiry_ym
                 FROM order_items oi
                 JOIN products p ON p.id = oi.product_id
                 WHERE oi.order_id = %s AND oi.call_id = %s
@@ -206,7 +222,9 @@ async def _fetch_order_snapshot(conn: Any, order_id: int, call_id: uuid.UUID | N
             await conn.execute(
                 """
                 SELECT oi.product_id, oi.product_label, oi.quantity, oi.unit_price_paise,
-                       p.stock AS current_stock, p.is_active, p.unit AS product_unit, p.category AS product_category
+                       p.stock AS current_stock, p.is_active, p.unit AS product_unit,
+                       p.count_unit AS product_count_unit, p.category AS product_category,
+                       p.mrp_paise, p.gst_pct, p.schedule_type, p.units_per_box, p.batch_no, p.expiry_ym
                 FROM order_items oi
                 JOIN products p ON p.id = oi.product_id
                 WHERE oi.order_id = %s
@@ -236,6 +254,13 @@ async def _fetch_order_snapshot(conn: Any, order_id: int, call_id: uuid.UUID | N
                 "unit_price_inr": unit_inr,
                 "line_total_paise": line_total,
                 "line_total_inr": line_inr,
+                "mrp_paise": item.get("mrp_paise"),
+                "mrp_inr": format_paise_inr(item["mrp_paise"]) if item.get("mrp_paise") is not None else None,
+                "gst_pct": float(item.get("gst_pct") or 5.0),
+                "schedule_type": item.get("schedule_type") or "OTC",
+                "units_per_box": int(item.get("units_per_box") or 1),
+                "batch_no": item.get("batch_no"),
+                "expiry_ym": item.get("expiry_ym"),
                 "current_stock": item["current_stock"],
             }
         )
@@ -370,8 +395,11 @@ async def identify_retailer(ctx: ToolContext, phone_or_shop_name: str) -> dict[s
         "retailer": {
             "id": retailer["id"],
             "shop_name": retailer["shop_name"],
+            "contact_name": retailer.get("contact_name") or "",
             "phone": retailer["phone"],
             "preferred_lang": retailer["preferred_lang"],
+            "drug_license_no": retailer.get("drug_license_no") or "",
+            "drug_license_status": retailer.get("drug_license_status") or "VERIFIED",
             "typical_items_note": retailer["typical_items_note"],
         },
         "last_confirmed_order": (
@@ -516,24 +544,46 @@ _OVERVIEW_QUERY_TOKENS = {
 
 
 _CATEGORY_SYNONYMS = {
-    "beverage": "beverages",
-    "drink": "beverages",
-    "drinks": "beverages",
-    "chai": "beverages",
-    "oil": "cooking oil",
-    "oils": "cooking oil",
-    "detergents": "detergent",
-    "soap": "personal care",
-    "soaps": "personal care",
-    "toothpaste": "personal care",
-    "biscuit": "biscuits",
-    "noodles": "instant food",
-    "staple": "staples",
+    "fever": "fever & pain",
+    "pain": "fever & pain",
+    "headache": "fever & pain",
+    "paracetamol": "fever & pain",
+    "pcm": "fever & pain",
+    "fever & pain": "fever & pain",
+    "fever pain": "fever & pain",
+    "ors": "hydration & ors",
+    "hydration": "hydration & ors",
+    "rehydration": "hydration & ors",
+    "electrolyte": "hydration & ors",
+    "glucose": "hydration & ors",
+    "energy": "hydration & ors",
+    "hydration & ors": "hydration & ors",
+    "antiseptic": "antiseptics & wound care",
+    "antiseptics": "antiseptics & wound care",
+    "wound": "antiseptics & wound care",
+    "wound care": "antiseptics & wound care",
+    "cream": "antiseptics & wound care",
+    "bandage": "antiseptics & wound care",
+    "cold": "cold, sprays & devices",
+    "cough": "cold, sprays & devices",
+    "spray": "cold, sprays & devices",
+    "sprays": "cold, sprays & devices",
+    "pain spray": "cold, sprays & devices",
+    "device": "cold, sprays & devices",
+    "devices": "cold, sprays & devices",
+    "thermometer": "cold, sprays & devices",
+    "syrup": "syrups & rx",
+    "syrups": "syrups & rx",
+    "rx": "syrups & rx",
+    "prescription": "syrups & rx",
+    "antibiotic": "syrups & rx",
+    "schedule h": "syrups & rx",
+    "schedule h1": "syrups & rx",
 }
 
 
 async def search_catalogue(ctx: ToolContext, query: str) -> dict[str, Any]:
-    """Search active wholesale FMCG SKUs or return real category overview on broad browse queries."""
+    """Search active B2B Pharma SKUs or return real category overview on broad browse queries."""
     outage = await _check_outage_with_bounded_retry(ctx, "search_catalogue")
     if outage:
         return outage
@@ -555,7 +605,14 @@ async def search_catalogue(ctx: ToolContext, query: str) -> dict[str, Any]:
     async with ctx.pool.connection() as conn:
         rows = await (
             await conn.execute(
-                "SELECT id, name, brand, variant, unit, category, aliases, price_paise, stock FROM products WHERE is_active = TRUE ORDER BY id"
+                """
+                SELECT id, name, brand, variant, unit, count_unit, category, aliases,
+                       price_paise, mrp_paise, gst_pct, schedule_type, orderable_by_ai,
+                       allow_substitution, units_per_box, batch_no, expiry_ym, stock
+                FROM products
+                WHERE is_active = TRUE
+                ORDER BY id
+                """
             )
         ).fetchall()
 
@@ -620,21 +677,29 @@ async def search_catalogue(ctx: ToolContext, query: str) -> dict[str, Any]:
 
     scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
     if not scored:
+        await _record_event(
+            ctx.pool,
+            ctx.call_id,
+            "missed_demand",
+            {"query": query.strip()},
+            severity="info",
+            trace_id=ctx.trace_id,
+        )
         return {
             "ok": True,
             "query": query,
             "count": 0,
             "is_ambiguous": False,
             "matches": [],
-            "message": "No matching SKU found in the active catalogue.",
+            "message": "No matching SKU found in the active pharma catalogue (logged under Missed Demand).",
         }
 
     top_score = scored[0][0]
-    # Keep high-relevance matches so ambiguous queries like "surf excel" or "milk packet" return all variants,
-    # while specific brand+unit queries like "surf excel 1kg" or "tata salt" resolve unambiguously.
     filtered = [row for score, row in scored if score >= max(45, top_score - 35)][:8]
-    matches = [
-        {
+    matches = []
+    for r in filtered:
+        orderable = bool(r.get("orderable_by_ai", True)) and r.get("schedule_type") not in ("SCHEDULE_H", "SCHEDULE_H1")
+        item: dict[str, Any] = {
             "product_id": r["id"],
             "label": _product_label(r),
             "name": r["name"],
@@ -643,13 +708,31 @@ async def search_catalogue(ctx: ToolContext, query: str) -> dict[str, Any]:
             "unit": r["unit"],
             "count_unit": _count_unit_for_product(r),
             "category": r["category"],
-            "price_paise": r["price_paise"],
-            "price_inr": format_paise_inr(r["price_paise"]),
+            "schedule_type": r.get("schedule_type") or "OTC",
+            "orderable_by_ai": orderable,
+            "allow_substitution": bool(r.get("allow_substitution", True)),
+            "units_per_box": int(r.get("units_per_box") or 1),
+            "batch_no": r.get("batch_no"),
+            "expiry_ym": r.get("expiry_ym"),
             "stock": r["stock"],
             "in_stock": r["stock"] > 0,
         }
-        for r in filtered
-    ]
+        if orderable:
+            item["price_paise"] = r["price_paise"]
+            item["price_inr"] = format_paise_inr(r["price_paise"])
+            item["mrp_paise"] = r.get("mrp_paise")
+            item["mrp_inr"] = format_paise_inr(r["mrp_paise"]) if r.get("mrp_paise") is not None else None
+            item["gst_pct"] = float(r.get("gst_pct") or 5.0)
+        else:
+            item["price_paise"] = None
+            item["price_inr"] = None
+            item["mrp_inr"] = None
+            item["restricted_note"] = (
+                f"Prescription-only ({r.get('schedule_type')}). Never add, substitute (Rule 65(11-A)), or quote price; "
+                "immediately escalate to Pharmacist Queue via request_human_handoff."
+            )
+        matches.append(item)
+
     return {
         "ok": True,
         "query": query,
@@ -664,7 +747,7 @@ async def find_alternatives(
     category: str | None = None,
     product_id: int | None = None,
 ) -> dict[str, Any]:
-    """Find in-stock substitute SKUs in the same category, ordered by lowest price."""
+    """Find in-stock OTC/Schedule K substitutes; enforces Rule 65(11-A) prohibition on Schedule H/H1 substitution."""
     outage = await _check_outage_with_bounded_retry(ctx, "find_alternatives")
     if outage:
         return outage
@@ -672,22 +755,51 @@ async def find_alternatives(
     async with ctx.pool.connection() as conn:
         resolved_category = category
         exclude_id = product_id or -1
-        if product_id is not None and not resolved_category:
+        if product_id is not None:
             prod = await (
-                await conn.execute("SELECT category FROM products WHERE id = %s", (product_id,))
+                await conn.execute(
+                    "SELECT name, category, schedule_type, allow_substitution FROM products WHERE id = %s",
+                    (product_id,),
+                )
             ).fetchone()
-            if prod:
+            if prod and not prod.get("allow_substitution", True):
+                return {
+                    "ok": False,
+                    "error": "SUBSTITUTION_PROHIBITED_RULE_65_11A",
+                    "schedule_type": prod.get("schedule_type") or "SCHEDULE_H",
+                    "alternatives": [],
+                    "message": (
+                        f"Under Rule 65(11-A), {prod['name']} ({prod.get('schedule_type')}) cannot be substituted — "
+                        "even for the same molecule. Escalate to the Pharmacist Review Queue via request_human_handoff."
+                    ),
+                }
+            if prod and not resolved_category:
                 resolved_category = prod["category"]
 
         if not resolved_category:
             return {"ok": True, "alternatives": [], "message": "Specify a category or product_id to find substitutes."}
 
+        if "syrups & rx" in resolved_category.lower() or resolved_category.strip().lower() in ("rx", "schedule h", "schedule h1"):
+            return {
+                "ok": False,
+                "error": "SUBSTITUTION_PROHIBITED_RULE_65_11A",
+                "schedule_type": "SCHEDULE_H",
+                "alternatives": [],
+                "message": "Scheduled Rx items cannot be auto-substituted (Rule 65(11-A)). Escalate to the Pharmacist Review Queue.",
+            }
+
         rows = await (
             await conn.execute(
                 """
-                SELECT id, name, brand, variant, unit, category, price_paise, stock
+                SELECT id, name, brand, variant, unit, count_unit, category, price_paise, mrp_paise,
+                       schedule_type, units_per_box, batch_no, expiry_ym, stock
                 FROM products
-                WHERE is_active = TRUE AND stock > 0 AND category ILIKE %s AND id != %s
+                WHERE is_active = TRUE
+                  AND orderable_by_ai = TRUE
+                  AND allow_substitution = TRUE
+                  AND stock > 0
+                  AND category ILIKE %s
+                  AND id != %s
                 ORDER BY price_paise ASC, id ASC
                 LIMIT 6
                 """,
@@ -706,6 +818,10 @@ async def find_alternatives(
                 "count_unit": _count_unit_for_product(r),
                 "price_paise": r["price_paise"],
                 "price_inr": format_paise_inr(r["price_paise"]),
+                "schedule_type": r.get("schedule_type") or "OTC",
+                "units_per_box": int(r.get("units_per_box") or 1),
+                "batch_no": r.get("batch_no"),
+                "expiry_ym": r.get("expiry_ym"),
                 "stock": r["stock"],
             }
             for r in rows
@@ -850,12 +966,59 @@ async def update_draft_item(
 
         product = await (
             await conn.execute(
-                    "SELECT id, name, variant, unit, category, price_paise, stock, is_active FROM products WHERE id = %s",
-                    (product_id,),
-                )
-            ).fetchone()
+                """
+                SELECT id, name, variant, unit, count_unit, category, price_paise, mrp_paise, gst_pct,
+                       schedule_type, orderable_by_ai, allow_substitution, units_per_box, batch_no, expiry_ym,
+                       stock, is_active
+                FROM products WHERE id = %s
+                """,
+                (product_id,),
+            )
+        ).fetchone()
         if not product or not product["is_active"]:
             return {"ok": False, "error": "product_not_found", "message": f"Product ID {product_id} is unavailable."}
+
+        schedule_type = product.get("schedule_type") or "OTC"
+        if not product.get("orderable_by_ai", True) or schedule_type in ("SCHEDULE_H", "SCHEDULE_H1"):
+            return {
+                "ok": False,
+                "error": "PRESCRIPTION_ONLY_HANDOFF_REQUIRED",
+                "product_id": product_id,
+                "label": _product_label(product),
+                "schedule_type": schedule_type,
+                "allow_substitution": bool(product.get("allow_substitution", False)),
+                "message": (
+                    f"{product['name']} is {schedule_type} prescription-only — AI cannot add or substitute it (Rule 65(11-A)). "
+                    "Immediately call request_human_handoff to route to the Pharmacist Review Queue."
+                ),
+            }
+
+        if schedule_type == "LICENCED_SYRUP":
+            eff_retailer_id = order.get("retailer_id") or ctx.retailer_id
+            lic_row = None
+            if eff_retailer_id is not None:
+                lic_row = await (
+                    await conn.execute(
+                        "SELECT shop_name, drug_license_no, drug_license_status FROM retailers WHERE id = %s",
+                        (eff_retailer_id,),
+                    )
+                ).fetchone()
+            lic_status = (lic_row or {}).get("drug_license_status") or "PENDING"
+            if lic_status != "VERIFIED":
+                return {
+                    "ok": False,
+                    "error": "DRUG_LICENSE_REQUIRED",
+                    "rule": "G.S.R. 477(E)",
+                    "effective_date": "2026-06-15",
+                    "product_id": product_id,
+                    "label": _product_label(product),
+                    "drug_license_status": lic_status,
+                    "drug_license_no": (lic_row or {}).get("drug_license_no") or "",
+                    "message": (
+                        f"Under G.S.R. 477(E) (effective 15 June 2026), oral syrups require a VERIFIED Form 20B/21B drug license; "
+                        f"this chemist's license status is {lic_status}. Block add and offer Pharmacist verification via request_human_handoff."
+                    ),
+                }
 
         count_unit = _count_unit_for_product(product)
         if product["stock"] <= 0:
@@ -907,7 +1070,20 @@ async def update_draft_item(
             new_status="draft",
             bump_version=True,
         )
-        return {"ok": True, "action": "upserted", "draft": snapshot}
+        return {
+            "ok": True,
+            "action": "upserted",
+            "item_added": {
+                "product_id": product_id,
+                "unit": product["unit"],
+                "count_unit": count_unit,
+                "units_per_box": int(product.get("units_per_box") or 1),
+                "schedule_type": schedule_type,
+                "batch_no": product.get("batch_no"),
+                "expiry_ym": product.get("expiry_ym"),
+            },
+            "draft": snapshot,
+        }
 
 
 async def prepare_order_readback(ctx: ToolContext, delivery_note: str = "") -> dict[str, Any]:
@@ -1202,7 +1378,8 @@ async def request_human_handoff(ctx: ToolContext, reason: str, summary: str) -> 
             await conn.execute(
                 """
                 SELECT cs.id, cs.caller_phone, cs.language, cs.handoff_reason, cs.handoff_summary_json,
-                       r.shop_name, r.phone AS retailer_phone
+                       r.shop_name, r.contact_name, r.phone AS retailer_phone,
+                       r.drug_license_no, r.drug_license_status
                 FROM call_sessions cs
                 LEFT JOIN retailers r ON r.id = cs.retailer_id
                 WHERE cs.id = %s
@@ -1258,7 +1435,10 @@ async def request_human_handoff(ctx: ToolContext, reason: str, summary: str) -> 
             "reason": merged_reasons or clean_reason,
             "summary": merged_summary or clean_summary,
             "escalations": escalations,
-            "retailer_shop": (session or {}).get("shop_name") or "Unknown caller",
+            "retailer_shop": (session or {}).get("shop_name") or "Walk-in Chemist",
+            "contact_name": (session or {}).get("contact_name") or "",
+            "drug_license_no": (session or {}).get("drug_license_no") or "",
+            "drug_license_status": (session or {}).get("drug_license_status") or "",
             "caller_phone": (session or {}).get("retailer_phone") or (session or {}).get("caller_phone") or "Unknown",
             "language": (session or {}).get("language") or "unknown",
             "draft_order_id": draft_snapshot["order_id"] if draft_snapshot else (prev_brief.get("draft_order_id") if isinstance(prev_brief, dict) else None),
@@ -1292,8 +1472,8 @@ async def request_human_handoff(ctx: ToolContext, reason: str, summary: str) -> 
         "order_status": "human_review" if draft_snapshot else None,
         "brief": brief,
         "message": (
-            "Escalation brief has been placed in the wholesaler's Human Review queue. "
-            "Do NOT claim a human shopkeeper is connected yet—tell the caller you are connecting them now and to hold."
+            "Escalation brief has been placed in the Pharmacist Review Queue. "
+            "Do NOT claim a human pharmacist is connected yet—tell the caller you are connecting the pharmacist now and to hold."
         ),
     }
 
@@ -1456,13 +1636,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_catalogue",
-            "description": "Search active wholesale FMCG products by English name, brand, variant, category, or Hindi/Telugu alias.",
+            "description": "Search active B2B Pharma SKUs by medicine name, molecule, brand, category, or Hindi/Telugu alias.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Include brand and size/unit when known (e.g., 'Surf Excel 1kg', 'Tata Salt', 'namak', 'uppu', 'tel').",
+                        "description": "Include brand/molecule/strength when known (e.g., 'Dolo 650', 'Electral 21.8g', 'Dettol 125ml', 'paracetamol', 'ors').",
                     }
                 },
                 "required": ["query"],
@@ -1474,11 +1654,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "find_alternatives",
-            "description": "Find in-stock substitute SKUs in the same category when a product is out of stock or short.",
+            "description": "Find in-stock OTC/Schedule K substitutes in the same category when stock is 0 or short (blocked on Schedule H/H1 under Rule 65(11-A)).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "category": {"type": "string", "description": "Category name such as 'Cooking Oil' or 'Detergent'."},
+                    "category": {"type": "string", "description": "Category name such as 'Fever & Pain' or 'Antiseptics & Wound Care'."},
                     "product_id": {"type": "integer", "description": "Optional unavailable product ID to exclude and infer category from."},
                 },
                 "additionalProperties": False,
@@ -1549,17 +1729,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "request_human_handoff",
-            "description": "Escalate the call to the human shopkeeper with a structured brief and move draft to human_review.",
+            "description": "Escalate the call to the Pharmacist Review Queue with a structured compliance brief and move draft to human_review.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "reason": {
                         "type": "string",
-                        "description": "Short reason code/label (e.g., 'customer_requested_shopkeeper', 'price_dispute', 'product_not_found', 'repeated_stt_failure').",
+                        "description": "Short reason code/label (e.g., 'rx_schedule_h_handoff', 'drug_license_verification', 'customer_requested_pharmacist', 'price_dispute', 'dosage_advice_requested', 'repeated_stt_failure').",
                     },
                     "summary": {
                         "type": "string",
-                        "description": "Concise escalation brief summarizing what the caller wants and any unresolved issue.",
+                        "description": "Concise escalation brief summarizing the medicine/compliance reason, chemist Form 20B/21B status, and requested quantities.",
                     },
                 },
                 "required": ["reason", "summary"],
