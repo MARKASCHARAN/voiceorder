@@ -1,0 +1,1305 @@
+"""Tests for Exotel PSTN bridge, audio resampling/VAD, per-turn tool badges, and transcript bug fixes."""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import struct
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+from app.agent.graph import VoiceOrderGraphRunner, _enforce_authoritative_confirmation_reply
+from app.agent.llm_router import MultiProviderLLMRouter
+from app.agent.tools import (
+    TOOL_SCHEMAS,
+    ToolContext,
+    confirm_order,
+    dispatch_tool,
+    end_call_tool,
+    get_current_draft,
+    get_last_confirmed_order,
+    prepare_order_readback,
+    request_human_handoff,
+    save_callback_request,
+    search_catalogue,
+    update_draft_item,
+)
+from app.api.call_store import (
+    get_last_confirmed_order_summary,
+    greeting_for_retailer,
+    infer_text_language,
+    resolve_stt_language_hint,
+)
+from app.db.pool import call_scoped_transaction
+from app.db.seed import get_stt_keyterms
+from app.api.rate_limit import InMemoryRateLimiter
+from app.api.routes_calls import router as calls_router
+from app.api.routes_dashboard import agent_router, router as dashboard_router
+from app.api.ws_calls import CallWebSocketManager
+from app.telephony.audio import (
+    EnergyVAD,
+    chunk_pcm_for_exotel,
+    pcm16_to_wav_bytes,
+    resample_pcm16,
+    wav_bytes_to_pcm16,
+)
+from app.telephony.exotel_adapter import _generate_hold_ringback_chunks, _read_exotel_handshake, telephony_router
+from app.voice.tts import _clean_text_for_speech
+
+
+def _make_sine_pcm16(freq_hz: float, duration_ms: int, sample_rate: int = 8000, amp: int = 6000) -> bytes:
+    n = int(sample_rate * duration_ms / 1000)
+    samples = [int(amp * math.sin(2 * math.pi * freq_hz * i / sample_rate)) for i in range(n)]
+    return struct.pack(f"<{n}h", *samples)
+
+
+def test_pcm_audio_roundtrip_resampling_and_vad():
+    pcm_8k = _make_sine_pcm16(440.0, 500, sample_rate=8000, amp=5000)
+    wav_8k = pcm16_to_wav_bytes(pcm_8k, sample_rate=8000)
+    extracted, rate = wav_bytes_to_pcm16(wav_8k)
+    assert rate == 8000
+    assert extracted == pcm_8k
+
+    pcm_16k = resample_pcm16(pcm_8k, 8000, 16000)
+    assert abs(len(pcm_16k) - len(pcm_8k) * 2) <= 4
+    back_8k = resample_pcm16(pcm_16k, 16000, 8000)
+    assert abs(len(back_8k) - len(pcm_8k)) <= 4
+
+    chunks = chunk_pcm_for_exotel(pcm_8k, sample_rate=8000)
+    assert len(chunks) >= 1
+    assert all(len(c) % 320 == 0 for c in chunks)
+
+    vad = EnergyVAD(sample_rate=8000, speech_threshold_rms=400.0, min_speech_ms=200, silence_hang_ms=400)
+    speech = _make_sine_pcm16(400.0, 400, sample_rate=8000, amp=5000)
+    silence = b"\x00\x00" * 1600  # 200ms @ 8kHz
+
+    # Feed speech in 100ms slices then 600ms silence -> triggers utterance emission
+    out = None
+    for i in range(0, len(speech), 1600):
+        out = vad.process_chunk(speech[i : i + 1600])
+        assert out is None
+    for _ in range(3):
+        res = vad.process_chunk(silence)
+        if res:
+            out = res
+    assert out is not None and len(out) > len(speech)
+
+
+@pytest.mark.asyncio
+async def test_exact_sku_search_is_unambiguous_and_confirm_keeps_session_active(db_pool, active_call_id):
+    ctx = ToolContext(pool=db_pool, call_id=active_call_id)
+
+    # Exact brand + size must resolve unambiguously without stalling
+    exact_surf = await search_catalogue(ctx, "Surf Excel 1kg")
+    assert exact_surf["ok"] is True
+    assert exact_surf["count"] == 1
+    assert exact_surf["is_ambiguous"] is False
+    assert exact_surf["matches"][0]["unit"] == "1kg"
+
+    exact_salt = await search_catalogue(ctx, "Tata Salt")
+    assert exact_salt["ok"] is True
+    assert exact_salt["count"] == 1
+    assert exact_salt["is_ambiguous"] is False
+
+    # Omitting size on Surf Excel stays ambiguous
+    ambig_surf = await search_catalogue(ctx, "Surf Excel")
+    assert ambig_surf["is_ambiguous"] is True
+    assert ambig_surf["count"] == 2
+
+    # Confirming order keeps call_sessions.status active until explicit hangup
+    await update_draft_item(ctx, exact_surf["matches"][0]["product_id"], 2)
+    await prepare_order_readback(ctx)
+    confirmed = await confirm_order(ctx, explicit_customer_confirmed=True, idempotency_key="keep-call-open-1")
+    assert confirmed["ok"] is True
+    assert confirmed["status"] == "confirmed"
+
+    async with db_pool.connection() as conn:
+        row = await (await conn.execute("SELECT status FROM call_sessions WHERE id = %s", (active_call_id,))).fetchone()
+        assert row["status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_per_turn_tool_badges_do_not_repeat_across_turns(db_pool, active_call_id, test_settings):
+    checkpointer = AsyncPostgresSaver(db_pool)
+    await checkpointer.setup()
+
+    turn_num = 0
+
+    async def scripted_llm(**kwargs):
+        nonlocal turn_num
+        msgs = kwargs["messages"]
+        has_tool_result_last = msgs[-1]["role"] == "tool"
+        if not has_tool_result_last:
+            turn_num += 1
+            query = "Tata Salt" if turn_num == 1 else "Surf Excel 1kg"
+            tc = SimpleNamespace(
+                id=f"tc_turn_{turn_num}",
+                function=SimpleNamespace(name="search_catalogue", arguments=json.dumps({"query": query})),
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[tc]))],
+                usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10, total_tokens=30),
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=f"Done turn {turn_num}", tool_calls=None))],
+            usage=SimpleNamespace(prompt_tokens=25, completion_tokens=10, total_tokens=35),
+        )
+
+    router = MultiProviderLLMRouter(test_settings, clients={"groq": SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=scripted_llm)))})
+    runner = VoiceOrderGraphRunner(pool=db_pool, router=router, settings=test_settings, checkpointer=checkpointer)
+
+    r1 = await runner.run_turn(call_id=str(active_call_id), user_text="Tata Salt")
+    assert [t["args"]["query"] for t in r1["tool_traces"]] == ["Tata Salt"]
+
+    r2 = await runner.run_turn(call_id=str(active_call_id), user_text="Surf Excel 1kg")
+    # Turn 2 MUST contain ONLY Turn 2's tool call, NOT Turn 1's!
+    assert [t["args"]["query"] for t in r2["tool_traces"]] == ["Surf Excel 1kg"]
+
+
+@pytest.mark.asyncio
+async def test_exotel_outbound_passthru_status_and_ws_handshake(db_pool, test_settings):
+    exo_settings = test_settings.model_copy(
+        update={
+            "exotel_account_sid": "sid_test_123",
+            "exotel_api_key": "key_test_abc",
+            "exotel_api_token": "tok_test_xyz",
+            "exotel_subdomain": "api.exotel.com",
+            "exotel_exophone": "08047123456",
+            "shopkeeper_phone": "+919900011111",
+            "public_base_url": "https://voiceorder-demo.trycloudflare.com",
+            "exotel_sample_rate": 8000,
+        }
+    )
+
+    app = FastAPI()
+    app.include_router(calls_router)
+    app.include_router(dashboard_router)
+    app.include_router(telephony_router)
+    app.state.db_pool = db_pool
+    app.state.settings = exo_settings
+    app.state.llm_router = MultiProviderLLMRouter(exo_settings, clients={})
+    app.state.ws_manager = CallWebSocketManager()
+    app.state.rate_limiter = InMemoryRateLimiter()
+
+    captured_requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(
+            {
+                "url": str(request.url),
+                "auth": request.headers.get("authorization"),
+                "body": request.content.decode("utf-8"),
+            }
+        )
+        return httpx.Response(200, json={"Call": {"Sid": "EXO_OUT_555"}})
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.AsyncClient
+
+    def mock_client_factory(*args, **kwargs):
+        kwargs["transport"] = transport
+        return real_client(*args, **kwargs)
+
+    with TestClient(app) as client:
+        st = client.get("/api/telephony/status").json()
+        assert st["ready"] is True
+        assert st["stream_wss_url"] == "wss://voiceorder-demo.trycloudflare.com/ws/exotel/stream"
+        assert st["passthru_url"] == "https://voiceorder-demo.trycloudflare.com/api/telephony/exotel-passthru"
+        assert st["status_callback_url"] == "https://voiceorder-demo.trycloudflare.com/api/telephony/exotel-status"
+
+        with patch("app.telephony.exotel_adapter.httpx.AsyncClient", side_effect=mock_client_factory):
+            out = client.post("/api/telephony/call-out", json={"phone_number": "+919848011111", "retailer_id": 1})
+            assert out.status_code == 200
+            body = out.json()
+            call_id = body["session"]["id"]
+            assert body["exotel_call_sid"] == "EXO_OUT_555"
+            assert body["session"]["status"] == "ringing"
+
+        assert len(captured_requests) == 1
+        assert captured_requests[0]["url"] == "https://api.exotel.com/v1/Accounts/sid_test_123/Calls/connect"
+        expected_auth = base64.b64encode(b"key_test_abc:tok_test_xyz").decode("ascii")
+        assert captured_requests[0]["auth"] == f"Basic {expected_auth}"
+        assert "StreamType=bidirectional" in captured_requests[0]["body"]
+        assert "CallerId=08047123456" in captured_requests[0]["body"]
+
+        # StatusCallback -> in_progress -> no-answer -> completed
+        s1 = client.post("/api/telephony/exotel-status", data={"CallSid": "EXO_OUT_555", "CallStatus": "in-progress"})
+        assert s1.status_code == 200 and s1.json()["status"] == "in_progress"
+
+        # Passthru when not handoff_requested -> handoff=False
+        p1 = client.get("/api/telephony/exotel-passthru", params={"CustomField": call_id})
+        assert p1.status_code == 200 and p1.json()["handoff"] is False
+
+        # StatusCallback=completed must NOT overwrite handoff_requested
+        async with db_pool.connection() as conn:
+            await conn.execute("UPDATE call_sessions SET status = 'handoff_requested' WHERE id = %s", (call_id,))
+        s_hold = client.post("/api/telephony/exotel-status", data={"CallSid": "EXO_OUT_555", "Status": "completed"})
+        assert s_hold.status_code == 200 and s_hold.json()["status"] == "handoff_requested"
+        async with db_pool.connection() as conn:
+            await conn.execute("UPDATE call_sessions SET status = 'in_progress' WHERE id = %s", (call_id,))
+
+        # Simulate WebSocket start -> stop handshake
+        with patch("app.telephony.exotel_adapter.synthesize_speech", new=AsyncMock(return_value=SimpleNamespace(ok=False, audio_base64=None, error="skip"))):
+            with client.websocket_connect("/ws/exotel/stream") as ws:
+                ws.send_json({"event": "connected"})
+                ws.send_json(
+                    {
+                        "event": "start",
+                        "start": {
+                            "stream_sid": "STR_1",
+                            "call_sid": "EXO_OUT_555",
+                            "from": "+919848011111",
+                            "media_format": {"encoding": "raw", "sample_rate": "8000"},
+                        },
+                    }
+                )
+                ws.send_json({"event": "stop"})
+                # Give ASGI loop a brief tick to finish processing 'stop' before client closes socket
+                import time
+                time.sleep(0.05)
+
+        # Check session ended cleanly on stop
+        sess = client.get(f"/api/calls/{call_id}").json()["session"]
+        assert sess["status"] == "completed"
+        assert sess["exotel_stream_sid"] == "STR_1"
+
+
+@pytest.mark.asyncio
+async def test_agent_settings_three_languages_only_and_end_call_tool(db_pool, active_call_id, test_settings):
+    # Verify Telugu, Hindi/Hinglish, and English language detection strictly (no Kannada/Tamil/Marathi drift)
+    assert infer_text_language("నమస్కారం 2 ప్యాకెట్లు పంపండి") == "te-IN"
+    assert infer_text_language("नमस्ते, 2 चीनी भेज दो") == "hi-IN"
+    assert infer_text_language("2 Tata Salt aur 1 Surf Excel chahiye") == "hi-IN"
+    assert infer_text_language("Please send two packs of Tata Salt") == "en-IN"
+
+    ctx = ToolContext(pool=db_pool, call_id=active_call_id)
+    sugar = await search_catalogue(ctx, "चीनी")
+    assert sugar["ok"] is True and sugar["count"] >= 2
+
+    # Verify agent_settings restricts languages & voices strictly to Telugu, Hindi/Hinglish, English
+    app = FastAPI()
+    app.include_router(calls_router)
+    app.include_router(dashboard_router)
+    app.include_router(agent_router)
+    app.state.db_pool = db_pool
+    app.state.settings = test_settings
+    app.state.llm_router = MultiProviderLLMRouter(test_settings, clients={})
+    app.state.ws_manager = CallWebSocketManager()
+    app.state.rate_limiter = InMemoryRateLimiter()
+
+    with TestClient(app) as client:
+        r_get = client.get("/api/agent/settings")
+        assert r_get.status_code == 200
+        lang_codes = [l["code"] for l in r_get.json()["languages"]]
+        assert set(lang_codes) == {"auto", "te-IN", "hi-IN", "en-IN"}
+        assert all(v["lang"] in ("te-IN", "hi-IN", "en-IN") for v in r_get.json()["voices"])
+
+        # Injecting kn-IN / ta-IN / mr-IN must strip unsupported codes & save per-language voices cleanly
+        r_put = client.put(
+            "/api/agent/settings",
+            json={
+                "default_language": "en-IN",
+                "language_mode": "fixed",
+                "enabled_languages": ["te-IN", "hi-IN", "ta-IN", "kn-IN", "en-IN"],
+                "tts_speaker": "ishita_en_customer",
+                "tts_pace": 1.05,
+                "voice_notes": "Speak concisely and mention afternoon dispatch.",
+                "custom_greeting": "Hello! Ready for today's wholesale order?",
+                "language_voices": {
+                    "te-IN": "pooja_te_conversation",
+                    "hi-IN": "ishita_enhi_customer",
+                    "en-IN": "simran_en_customer",
+                    "ta-IN": "aravind",
+                },
+                "custom_greetings": {"te-IN": "నమస్కారం!", "kn-IN": "Ignored"},
+            },
+        )
+        assert r_put.status_code == 200
+        saved = r_put.json()["settings"]
+        assert saved["default_language"] == "en-IN"
+        assert saved["language_mode"] == "fixed"
+        assert saved["enabled_languages"] == ["te-IN", "hi-IN", "en-IN"]
+        assert saved["tts_speaker"] == "ishita_en_customer"
+        assert saved["language_voices"] == {
+            "te-IN": "pooja_te_conversation",
+            "hi-IN": "ishita_enhi_customer",
+            "en-IN": "simran_en_customer",
+        }
+        assert saved["custom_greetings"]["te-IN"] == "నమస్కారం!"
+        assert "kn-IN" not in saved["custom_greetings"]
+        assert abs(saved["tts_pace"] - 1.05) < 0.01
+
+        c_new = client.post("/api/calls", json={"retailer_id": 1}).json()
+        assert c_new["greeting_text"] == "Hello! Ready for today's wholesale order?"
+
+    # Verify end_call tool marks session completed cleanly & abandons open draft
+    await update_draft_item(ctx, sugar["matches"][0]["product_id"], 1)
+    end_res = await end_call_tool(ctx, reason="caller_requested_hangup")
+    assert end_res["ok"] is True and end_res["status"] == "completed"
+    async with db_pool.connection() as conn:
+        row = await (await conn.execute("SELECT status FROM call_sessions WHERE id = %s", (active_call_id,))).fetchone()
+        assert row["status"] == "completed"
+        ord_row = await (await conn.execute("SELECT status FROM orders WHERE call_id = %s", (active_call_id,))).fetchone()
+        assert ord_row["status"] == "abandoned"
+
+
+@pytest.mark.asyncio
+async def test_enabled_languages_stt_hint_speech_cleanup_and_retailer_language(db_pool, test_settings):
+    # 1. Speech cleanup removes markdown and converts bullets into pauses
+    cleaned = _clean_text_for_speech("**नमस्ते!**\n- 2 Surf Excel *1kg*\n- ₹276 total")
+    assert "*" not in cleaned
+    assert cleaned == "नमस्ते!, 2 Surf Excel 1kg, ₹276 total"
+
+    # 2. STT language anchoring across Telugu, Hindi/Hinglish & English codemix
+    assert resolve_stt_language_hint({"default_language": "auto", "enabled_languages": ["hi-IN", "en-IN"]}) == "hi-IN"
+    assert resolve_stt_language_hint({"default_language": "auto", "enabled_languages": ["te-IN", "hi-IN", "en-IN"]}, "te-IN") == "te-IN"
+    assert resolve_stt_language_hint({"default_language": "auto", "enabled_languages": ["en-IN"]}) == "en-IN"
+    assert resolve_stt_language_hint({"default_language": "en-IN", "enabled_languages": ["hi-IN", "en-IN"]}) == "en-IN"
+    assert resolve_stt_language_hint({"default_language": "hi-IN", "enabled_languages": ["hi-IN", "en-IN"]}, "en-IN") == "hi-IN"
+
+    # 3. Wideband 16 kHz adaptive VAD defaults
+    vad = EnergyVAD()
+    assert vad.sample_rate == 16000
+    assert vad.silence_hang_ms == 650
+    assert vad.thinking_hang_ms == 1150
+
+    # 4. Dashboard enabled_languages & retailer preferred language endpoint (te-IN / hi-IN / en-IN only)
+    app = FastAPI()
+    app.include_router(calls_router)
+    app.include_router(dashboard_router)
+    app.include_router(agent_router)
+    app.state.db_pool = db_pool
+    app.state.settings = test_settings
+    app.state.llm_router = MultiProviderLLMRouter(test_settings, clients={})
+    app.state.ws_manager = CallWebSocketManager()
+    app.state.rate_limiter = InMemoryRateLimiter()
+
+    with TestClient(app) as client:
+        r_put = client.put(
+            "/api/agent/settings",
+            json={
+                "enabled_languages": ["te-IN", "hi-IN", "en-IN"],
+                "default_language": "auto",
+                "custom_greeting": "",
+            },
+        )
+        assert r_put.status_code == 200
+        assert r_put.json()["settings"]["enabled_languages"] == ["te-IN", "hi-IN", "en-IN"]
+
+        r_get = client.get("/api/agent/settings")
+        assert r_get.status_code == 200
+        assert r_get.json()["settings"]["enabled_languages"] == ["te-IN", "hi-IN", "en-IN"]
+
+        r_patch = client.patch("/api/retailers/1/language", json={"preferred_lang": "en-IN"})
+        assert r_patch.status_code == 200
+        assert r_patch.json()["retailer"]["preferred_lang"] == "en-IN"
+
+        r_tel = client.patch("/api/retailers/1/language", json={"preferred_lang": "te-IN"})
+        assert r_tel.status_code == 200
+        assert r_tel.json()["retailer"]["preferred_lang"] == "te-IN"
+
+        for unsupported in ("ta-IN", "kn-IN", "mr-IN"):
+            r_invalid = client.patch("/api/retailers/1/language", json={"preferred_lang": unsupported})
+            assert r_invalid.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_overview_search_roundrobin_keyterms_adaptive_vad_and_repeat_greeting(db_pool, active_call_id):
+    ctx = ToolContext(pool=db_pool, call_id=active_call_id)
+
+    # 1. Broad wholesale query returns actual DB categories without inventing empty results
+    overview = await search_catalogue(ctx, "wholesale available products")
+    assert overview["ok"] is True
+    assert overview.get("is_overview") is True
+    assert "Cooking Oil" in overview["categories"]
+    assert "Detergent" in overview["categories"]
+    assert "Pulses" not in overview["categories"]
+
+    # 2. Round-robin keyterms guarantee every brand across all 15 seeded SKUs fits inside 50 slots
+    keyterms = await get_stt_keyterms(db_pool, limit=50)
+    assert len(keyterms) <= 50
+    for expected_brand in ("Surf Excel", "Freedom", "Madhur", "Maggi", "Colgate", "Parle-G"):
+        assert expected_brand in keyterms
+
+    # 3. Adaptive short-clause VAD waits past 600ms silence on <900ms speech, snapping after 800ms total silence
+    vad = EnergyVAD(sample_rate=8000, speech_threshold_rms=400.0, min_speech_ms=200, silence_hang_ms=550)
+    short_speech = _make_sine_pcm16(440.0, 400, sample_rate=8000, amp=5000)
+    silence_200ms = b"\x00\x00" * 1600
+    for i in range(0, len(short_speech), 1600):
+        assert vad.process_chunk(short_speech[i : i + 1600]) is None
+    assert vad.process_chunk(silence_200ms) is None  # 200ms
+    assert vad.process_chunk(silence_200ms) is None  # 400ms
+    assert vad.process_chunk(silence_200ms) is None  # 600ms (extended pause grace!)
+    emitted = vad.process_chunk(silence_200ms)       # 800ms (>= 550+250ms)
+    assert emitted is not None and len(emitted) > len(short_speech)
+
+    # 4. Concise AI-disclosed inbound/outbound greetings without awkward shop-name honorifics
+    last_summary = await get_last_confirmed_order_summary(db_pool, 1)
+    assert last_summary and "Freedom" in last_summary
+    text_hi, lang_hi = greeting_for_retailer(
+        {"shop_name": "Sri Lakshmi Kirana", "preferred_lang": "hi-IN"},
+        {"default_language": "hi-IN", "enabled_languages": ["hi-IN", "en-IN"], "custom_greeting": ""},
+        last_order_summary=last_summary,
+        direction="inbound",
+    )
+    assert lang_hi == "hi-IN"
+    assert "AI" in text_hi and "Sri Lakshmi Kirana" in text_hi and "जी!" not in text_hi
+
+    # 5. Soft hold ringback tone chunks align cleanly to 320-byte Exotel PCM framing
+    hold_chunks = _generate_hold_ringback_chunks(16000)
+    assert len(hold_chunks) >= 1 and all(len(c) % 320 == 0 for c in hold_chunks)
+
+
+@pytest.mark.asyncio
+async def test_session_808b81f5_order_integrity_units_version_lock_and_milk_ambiguity(db_pool, active_call_id):
+    import uuid
+
+    ctx = ToolContext(pool=db_pool, call_id=active_call_id)
+
+    # 1. Generic "milk packet" must surface BOTH Amul Taaza and Amul Gold as ambiguous
+    milk = await search_catalogue(ctx, "milk packet")
+    assert milk["ok"] is True
+    assert milk["is_ambiguous"] is True
+    milk_names = {m["name"] for m in milk["matches"]}
+    assert {"Amul Taaza", "Amul Gold"}.issubset(milk_names)
+    assert all(m["count_unit"] == "packet" for m in milk["matches"])
+
+    # 2. insufficient_stock returns authoritative count unit ("packet" for 1L milk, "pack" for Wheel)
+    taaza_id = next(m["product_id"] for m in milk["matches"] if m["name"] == "Amul Taaza")
+    gold_id = next(m["product_id"] for m in milk["matches"] if m["name"] == "Amul Gold")
+    wheel = await search_catalogue(ctx, "Wheel 1kg")
+    wheel_id = wheel["matches"][0]["product_id"]
+
+    short_gold = await update_draft_item(ctx, gold_id, 25)
+    assert short_gold["ok"] is False and short_gold["error"] == "insufficient_stock"
+    assert short_gold["unit"] == "packet"
+    assert "packet" in short_gold["message"]
+
+    short_wheel = await update_draft_item(ctx, wheel_id, 45)
+    assert short_wheel["ok"] is False and short_wheel["error"] == "insufficient_stock"
+    assert short_wheel["unit"] == "pack"
+
+    # 3. confirm_order LLM schema exposes NO idempotency_key
+    confirm_schema = next(s["function"] for s in TOOL_SCHEMAS if s["function"]["name"] == "confirm_order")
+    assert "idempotency_key" not in confirm_schema["parameters"]["properties"]
+
+    # 4. draft_version / readback_version locking & total accuracy (20 Taaza * 68 + 15 Gold * 76 = 2500)
+    up1 = await update_draft_item(ctx, taaza_id, 20)
+    assert up1["ok"] is True
+    ver_after_1 = up1["draft"]["draft_version"]
+
+    rb1 = await prepare_order_readback(ctx)
+    assert rb1["ok"] is True and rb1["draft"]["readback_version"] == ver_after_1
+
+    # Editing draft bumps draft_version and invalidates previous readback_version
+    up2 = await update_draft_item(ctx, gold_id, 15)
+    assert up2["ok"] is True
+    assert up2["draft"]["draft_version"] > ver_after_1
+    assert up2["draft"]["readback_version"] is None
+    assert up2["draft"]["total_paise"] == 20 * 6800 + 15 * 7600 == 250000
+
+    # Confirming with stale readback must be rejected cleanly with exact draft
+    stale = await dispatch_tool(ctx, "confirm_order", {"explicit_customer_confirmed": True})
+    assert stale["ok"] is False and stale["error"] == "readback_required"
+
+    rb2 = await prepare_order_readback(ctx)
+    assert rb2["ok"] is True and rb2["draft"]["total_paise"] == 250000
+
+    # Placeholder/LLM-style key rejected on direct confirm_order
+    bad_key = await confirm_order(ctx, explicit_customer_confirmed=True, idempotency_key="call-12345-confirm-1")
+    assert bad_key["ok"] is False and bad_key["error"] == "invalid_idempotency_key"
+
+    # dispatch_tool ignores any rogue LLM idempotency_key and stamps deterministic call:order:version key
+    confirmed = await dispatch_tool(
+        ctx,
+        "confirm_order",
+        {"explicit_customer_confirmed": True, "idempotency_key": "call-12345-confirm-1"},
+    )
+    assert confirmed["ok"] is True
+    assert confirmed["status"] == "confirmed"
+    assert confirmed["total_paise"] == 250000
+    assert confirmed["total_inr"] == "₹2500"
+    assert sum(i["quantity"] * i["unit_price_paise"] for i in confirmed["items"]) == confirmed["total_paise"]
+    expected_key = f"{active_call_id}:{confirmed['order_id']}:v{up2['draft']['draft_version']}"
+    assert confirmed["idempotency_key"] == expected_key
+
+    # Cross-call reuse of an existing idempotency_key must conflict, NEVER replay another call's order
+    other_call = uuid.uuid4()
+    async with db_pool.connection() as conn:
+        await conn.execute("INSERT INTO call_sessions (id, status) VALUES (%s, 'active')", (other_call,))
+    other_ctx = ToolContext(pool=db_pool, call_id=other_call)
+    await update_draft_item(other_ctx, wheel_id, 1)
+    await prepare_order_readback(other_ctx)
+    conflict = await confirm_order(other_ctx, explicit_customer_confirmed=True, idempotency_key=expected_key)
+    assert conflict["ok"] is False and conflict["error"] == "idempotency_key_conflict"
+
+    # 5. Lockout after confirmation: prepare_order_readback & update_draft_item reject ORDER_ALREADY_CONFIRMED
+    locked_rb = await prepare_order_readback(ctx)
+    assert locked_rb["ok"] is False and locked_rb["error"] == "ORDER_ALREADY_CONFIRMED"
+    locked_edit = await update_draft_item(ctx, wheel_id, 1)
+    assert locked_edit["ok"] is False and locked_edit["error"] == "ORDER_ALREADY_CONFIRMED"
+
+    # 6. Reply sanitizer overrides hallucinated ₹3184 when DB committed ₹2500
+    sanitized = _enforce_authoritative_confirmation_reply(
+        "आपका ऑर्डर सफलतापूर्वक दर्ज हो गया है। 20 अमूल ताज़ा और 15 अमूल गोल्ड, कुल ₹3184।",
+        [{"tool": "confirm_order", "args": {}, "result": confirmed}],
+        "Enabled Languages: hi-IN, en-IN.",
+    )
+    assert "₹2500" in sanitized and "3184" not in sanitized
+
+    # 7. Metro Mini Mart (en-IN) greets in English under Auto-Detect regardless of voice preset
+    text_en, lang_en = greeting_for_retailer(
+        {"shop_name": "Metro Mini Mart", "preferred_lang": "en-IN"},
+        {
+            "default_language": "auto",
+            "language_mode": "auto_mirror",
+            "enabled_languages": ["hi-IN", "en-IN"],
+            "tts_speaker": "ishita_enhi_customer",
+            "custom_greeting": "",
+        },
+    )
+    assert lang_en == "en-IN"
+    assert "Metro Mini Mart" in text_en
+
+    # Restore stock mutated in test DB for cleanliness
+    async with db_pool.connection() as conn:
+        await conn.execute("UPDATE products SET stock = 30 WHERE id = %s", (taaza_id,))
+        await conn.execute("UPDATE products SET stock = 24 WHERE id = %s", (gold_id,))
+
+
+@pytest.mark.asyncio
+async def test_session_0d1937d4_aliases_bulk_clear_loop_fallback_handoff_and_greetings(
+    db_pool, active_call_id, test_settings
+):
+    ctx = ToolContext(pool=db_pool, call_id=active_call_id)
+
+    # 1. Devanagari & Telugu script aliases must match Salt, Milk, Oil, Sugar, Detergent directly
+    hindi_salt = await search_catalogue(ctx, "नमक")
+    assert hindi_salt["ok"] is True and any(m["name"] == "Tata Salt" for m in hindi_salt["matches"])
+    telugu_salt = await search_catalogue(ctx, "ఉప్పు")
+    assert telugu_salt["ok"] is True and any(m["name"] == "Tata Salt" for m in telugu_salt["matches"])
+    hindi_sugar = await search_catalogue(ctx, "चीनी")
+    assert hindi_sugar["ok"] is True and any(m["name"] == "Madhur" for m in hindi_sugar["matches"])
+
+    # 2. Repeated request_human_handoff appends both escalations instead of overwriting the first
+    h1 = await request_human_handoff(
+        ctx,
+        reason="customer_requested_additions_after_confirmation",
+        summary="Customer requested 2 more Amul Taaza packets after confirming.",
+    )
+    assert h1["ok"] is True
+    h2 = await request_human_handoff(
+        ctx,
+        reason="price_dispute",
+        summary="Caller asked for price discount via shopkeeper.",
+    )
+    assert h2["ok"] is True
+    async with db_pool.connection() as conn:
+        row = await (
+            await conn.execute(
+                "SELECT handoff_reason, handoff_summary_json FROM call_sessions WHERE id = %s",
+                (active_call_id,),
+            )
+        ).fetchone()
+    assert "customer_requested_additions_after_confirmation" in row["handoff_reason"]
+    assert "price_dispute" in row["handoff_reason"]
+    escalations = row["handoff_summary_json"]["escalations"]
+    assert len(escalations) == 2
+    assert "2 more Amul Taaza" in row["handoff_summary_json"]["summary"]
+    assert "discount" in row["handoff_summary_json"]["summary"]
+
+    # 3. Multi-turn LangGraph: bulk wipe guard + loop-cap / empty-reply fallback uses live Postgres draft
+    class _ScriptedLoopClient:
+        def __init__(self, handler):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=handler))
+
+    call_step = 0
+
+    async def scripted_turns(**kwargs):
+        nonlocal call_step
+        call_step += 1
+        # Turn A step 1: Seed 2 items into cart cleanly
+        if call_step == 1:
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    id="tc_a1",
+                                    function=SimpleNamespace(
+                                        name="update_draft_item",
+                                        arguments=json.dumps({"product_id": 4, "quantity": 1}),
+                                    ),
+                                ),
+                                SimpleNamespace(
+                                    id="tc_a2",
+                                    function=SimpleNamespace(
+                                        name="update_draft_item",
+                                        arguments=json.dumps({"product_id": 5, "quantity": 1}),
+                                    ),
+                                ),
+                            ],
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=20, completion_tokens=20, total_tokens=40),
+            )
+        # Turn A step 2: return confirm of those 2 items
+        if call_step == 2:
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="सारे आइटम हटा दिए गए हैं। अब आर्डर खाली है।",
+                            tool_calls=None,
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=20, completion_tokens=20, total_tokens=40),
+            )
+        # Turn B step 1: Attempt unconfirmed bulk wipe on 2 items -> must be blocked by CONFIRM_CLEAR_ALL_REQUIRED
+        if call_step == 3:
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    id="tc_b1",
+                                    function=SimpleNamespace(
+                                        name="update_draft_item",
+                                        arguments=json.dumps({"product_id": 4, "quantity": 0}),
+                                    ),
+                                ),
+                                SimpleNamespace(
+                                    id="tc_b2",
+                                    function=SimpleNamespace(
+                                        name="update_draft_item",
+                                        arguments=json.dumps({"product_id": 5, "quantity": 0}),
+                                    ),
+                                ),
+                            ],
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=20, completion_tokens=20, total_tokens=40),
+            )
+        # Turn B step 2: Verify bulk wipe was rejected cleanly
+        if call_step == 4:
+            tool_payload = json.loads(kwargs["messages"][-1]["content"])
+            assert tool_payload["error"] == "CONFIRM_CLEAR_ALL_REQUIRED"
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="कौन सा आइटम हटाना है, या पूरा ऑर्डर खाली करना है?",
+                            tool_calls=None,
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=20, completion_tokens=20, total_tokens=40),
+            )
+        # Turn C step 1: Mutate Taaza qty=2 and then return tool_calls indefinitely until iteration cap (empty content)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=None,
+                        tool_calls=[
+                            SimpleNamespace(
+                                id=f"tc_loop_{call_step}",
+                                function=SimpleNamespace(
+                                    name="update_draft_item",
+                                    arguments=json.dumps({"product_id": 4, "quantity": 2}),
+                                ),
+                            )
+                        ],
+                    )
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=20, completion_tokens=20, total_tokens=40),
+        )
+
+    import uuid as _uuid
+
+    loop_call_id = _uuid.uuid4()
+    async with db_pool.connection() as conn:
+        await conn.execute("INSERT INTO call_sessions (id, status) VALUES (%s, 'active')", (loop_call_id,))
+
+    router = MultiProviderLLMRouter(test_settings, clients={"groq": _ScriptedLoopClient(scripted_turns)})
+    async with AsyncPostgresSaver.from_conn_string(test_settings.database_url) as checkpointer:
+        await checkpointer.setup()
+        runner = VoiceOrderGraphRunner(pool=db_pool, router=router, settings=test_settings, checkpointer=checkpointer)
+
+        # Turn A: model adds 2 items (Taaza + Gold = ₹144) yet falsely outputs "खाली है" -> DB fallback fixes it!
+        t_a = await runner.run_turn(
+            call_id=str(loop_call_id),
+            user_text="दोनों add कर दो",
+            retailer_context="Enabled Languages: hi-IN, en-IN.",
+        )
+        assert "₹144" in t_a["reply_text"]
+        assert "खाली" not in t_a["reply_text"]
+
+        # Turn B: bulk wipe without confirm_clear_all blocked -> draft keeps both items intact
+        t_b = await runner.run_turn(
+            call_id=str(loop_call_id),
+            user_text="पूरा हटा दो",
+            retailer_context="Enabled Languages: hi-IN, en-IN.",
+        )
+        assert "कौन सा" in t_b["reply_text"]
+        snap_b = await get_current_draft(ToolContext(pool=db_pool, call_id=loop_call_id))
+        assert len(snap_b["items"]) == 2
+
+        # Turn C: hits max_tool_iterations_per_turn with empty text -> falls back cleanly to live Postgres draft (₹212)
+        t_c = await runner.run_turn(
+            call_id=str(loop_call_id),
+            user_text="Taaza 2 कर दो",
+            retailer_context="Enabled Languages: hi-IN, en-IN.",
+        )
+        assert "₹212" in t_c["reply_text"]
+        assert "खाली" not in t_c["reply_text"]
+
+    # 4. Natural inbound vs outbound shop greetings without "Metro Mini Mart जी!"
+    out_en, lang_out_en = greeting_for_retailer(
+        {"shop_name": "Metro Mini Mart", "preferred_lang": "en-IN"},
+        {"default_language": "auto", "enabled_languages": ["te-IN", "hi-IN", "en-IN"], "custom_greeting": ""},
+        direction="outbound",
+    )
+    assert lang_out_en == "en-IN"
+    assert "Ready to order?" in out_en
+
+    out_hi, lang_out_hi = greeting_for_retailer(
+        {"shop_name": "Metro Mini Mart", "preferred_lang": "en-IN"},
+        {"default_language": "hi-IN", "enabled_languages": ["hi-IN"], "custom_greeting": ""},
+        direction="outbound",
+    )
+    assert lang_out_hi == "hi-IN"
+    assert "Metro Mini Mart जी" not in out_hi
+    assert "AI असिस्टेंट" in out_hi
+
+    out_te, lang_out_te = greeting_for_retailer(
+        {"shop_name": "Sri Lakshmi Kirana", "preferred_lang": "te-IN"},
+        {"default_language": "auto", "enabled_languages": ["te-IN", "hi-IN", "en-IN"], "custom_greeting": ""},
+        direction="outbound",
+    )
+    assert lang_out_te == "te-IN"
+    assert "AI అసిస్టెంట్" in out_te
+
+    # 5. End-call fallback generates warm goodbye when assistant text is empty after end_call tool
+    end_client_calls = 0
+
+    async def end_call_script(**kwargs):
+        nonlocal end_client_calls
+        end_client_calls += 1
+        if end_client_calls == 1:
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    id="tc_end_1",
+                                    function=SimpleNamespace(
+                                        name="end_call",
+                                        arguments=json.dumps({"reason": "order_complete_goodbye"}),
+                                    ),
+                                )
+                            ],
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=15, completion_tokens=10, total_tokens=25),
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=None))],
+            usage=SimpleNamespace(prompt_tokens=15, completion_tokens=5, total_tokens=20),
+        )
+
+    import uuid as _uuid2
+
+    end_call_uuid = _uuid2.uuid4()
+    async with db_pool.connection() as conn:
+        await conn.execute("INSERT INTO call_sessions (id, status) VALUES (%s, 'active')", (end_call_uuid,))
+    end_settings = test_settings.model_copy(update={"gemini_api_key": "", "sarvam_api_key": ""})
+    end_runner = VoiceOrderGraphRunner(
+        pool=db_pool,
+        router=MultiProviderLLMRouter(end_settings, clients={"groq": _ScriptedLoopClient(end_call_script)}),
+        settings=end_settings,
+        checkpointer=None,
+    )
+    end_turn = await end_runner.run_turn(
+        call_id=str(end_call_uuid),
+        user_text="Thank you, bye!",
+        retailer_context="Enabled Languages: hi-IN, en-IN.",
+    )
+    assert "goodbye" in end_turn["reply_text"].lower() or "धन्यवाद" in end_turn["reply_text"]
+
+
+@pytest.mark.asyncio
+async def test_strict_call_cart_isolation_rls_fk_abandoned_ist_and_ops_actions(db_pool, test_settings):
+    import uuid as _uuid
+
+    app = FastAPI()
+    app.include_router(calls_router)
+    app.include_router(dashboard_router)
+    app.include_router(agent_router)
+    app.include_router(telephony_router)
+    app.state.db_pool = db_pool
+    app.state.settings = test_settings
+    app.state.llm_router = MultiProviderLLMRouter(test_settings, clients={})
+    app.state.ws_manager = CallWebSocketManager()
+    app.state.rate_limiter = InMemoryRateLimiter()
+
+    with TestClient(app) as client:
+        # 1. Two calls from the SAME retailer get completely isolated empty drafts & fresh IDs
+        c1 = client.post("/api/calls", json={"retailer_id": 1}).json()
+        call_1_id = _uuid.UUID(c1["session"]["id"])
+        order_1_id = c1["draft"]["order_id"]
+        assert order_1_id is not None
+        assert c1["draft"]["status"] == "draft"
+        assert c1["draft"]["items"] == []
+
+        ctx1 = ToolContext(pool=db_pool, call_id=call_1_id, order_id=order_1_id, retailer_id=1)
+        await update_draft_item(ctx1, 1, 2)
+
+        # Call #2 from the exact same retailer must start with its own fresh EMPTY cart
+        c2 = client.post("/api/calls", json={"retailer_id": 1}).json()
+        call_2_id = _uuid.UUID(c2["session"]["id"])
+        order_2_id = c2["draft"]["order_id"]
+        assert call_2_id != call_1_id
+        assert order_2_id != order_1_id
+        assert c2["draft"]["items"] == []
+        assert c2["draft"]["total_paise"] == 0
+
+        # Read-only get_last_confirmed_order returns history WITHOUT modifying Call #2's empty cart
+        ctx2 = ToolContext(pool=db_pool, call_id=call_2_id, order_id=order_2_id, retailer_id=1)
+        past = await get_last_confirmed_order(ctx2)
+        assert past["ok"] is True and past["read_only"] is True
+        c2_after_past = await get_current_draft(ctx2)
+        assert c2_after_past["items"] == []
+
+        # 2. PostgreSQL RLS + Composite FK cross-call enforcement via call_scoped_transaction
+        async with call_scoped_transaction(db_pool, call_2_id) as conn:
+            cross_orders = await (
+                await conn.execute("SELECT id FROM orders WHERE id = %s", (order_1_id,))
+            ).fetchall()
+            assert cross_orders == []
+
+            # Composite FK physically blocks inserting an order_item using order_1_id under call_2_id
+            with pytest.raises(Exception):
+                await conn.execute(
+                    """
+                    INSERT INTO order_items (order_id, call_id, product_id, product_label, quantity, unit_price_paise)
+                    VALUES (%s, %s, 1, 'Tamper Item', 1, 100)
+                    """,
+                    (order_1_id, call_2_id),
+                )
+
+        # Even passing a mismatched order_id in ToolContext can never read/touch Call #1's cart
+        tamper_ctx = ToolContext(pool=db_pool, call_id=call_2_id, order_id=order_1_id, retailer_id=1)
+        tamper_draft = await get_current_draft(tamper_ctx)
+        assert tamper_draft["order_id"] is None and tamper_draft["items"] == []
+
+        # 3. Ending Call #1 transitions its unconfirmed draft automatically to 'abandoned'
+        end_resp = client.post(f"/api/calls/{call_1_id}/end").json()
+        assert end_resp["session"]["status"] == "completed"
+        assert end_resp["draft"]["status"] == "abandoned"
+
+        # 4. IST KPI Check: order confirmed just after IST midnight (~00:10 IST today) counts under Today IST
+        await update_draft_item(ctx2, 2, 1)
+        await prepare_order_readback(ctx2)
+        conf2 = await confirm_order(ctx2, explicit_customer_confirmed=True)
+        assert conf2["ok"] is True
+
+        async with db_pool.connection() as conn:
+            await conn.execute(
+                """
+                UPDATE orders
+                SET confirmed_at = (((NOW() AT TIME ZONE 'Asia/Kolkata')::date::timestamp AT TIME ZONE 'Asia/Kolkata') + INTERVAL '10 minutes')
+                WHERE id = %s
+                """,
+                (order_2_id,),
+            )
+
+        ov = client.get("/api/dashboard/overview").json()
+        assert ov["kpis"]["confirmed_orders"] >= 1
+        assert "error_events" in ov
+
+        # 5. Human Review resolve & Callback done & Archive stale drafts
+        c3 = client.post("/api/calls", json={"retailer_id": 2}).json()
+        call_3_id = _uuid.UUID(c3["session"]["id"])
+        ctx3 = ToolContext(pool=db_pool, call_id=call_3_id, order_id=c3["draft"]["order_id"], retailer_id=2)
+        await update_draft_item(ctx3, 3, 2)
+        await request_human_handoff(ctx3, reason="price_dispute", summary="Wants ₹5 discount")
+        cb = await save_callback_request(ctx3, preferred_time="5 PM IST", reason="Follow up discount")
+        assert cb["ok"] is True
+
+        done_cb = client.post(f"/api/dashboard/callbacks/{cb['callback_id']}/done")
+        assert done_cb.status_code == 200 and done_cb.json()["callback"]["status"] == "done"
+
+        resolved_h = client.post(f"/api/dashboard/handoffs/{call_3_id}/resolve")
+        assert resolved_h.status_code == 200
+        assert resolved_h.json()["session"]["status"] == "completed"
+        assert resolved_h.json()["draft"]["status"] == "abandoned"
+
+        # Archiving stale open drafts
+        c4 = client.post("/api/calls", json={"retailer_id": 3}).json()
+        async with db_pool.connection() as conn:
+            await conn.execute(
+                "UPDATE call_sessions SET status = 'completed' WHERE id = %s",
+                (_uuid.UUID(c4["session"]["id"]),),
+            )
+        arch = client.post("/api/dashboard/archive-open-drafts")
+        assert arch.status_code == 200 and arch.json()["archived_count"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_exotel_ws_dtmf_zero_triggers_handoff_in_caller_lang(db_pool, test_settings):
+    app = FastAPI()
+    app.include_router(calls_router)
+    app.include_router(telephony_router)
+    app.state.db_pool = db_pool
+    app.state.settings = test_settings
+    app.state.llm_router = MultiProviderLLMRouter(test_settings, clients={})
+    app.state.ws_manager = CallWebSocketManager()
+    app.state.rate_limiter = InMemoryRateLimiter()
+
+    with TestClient(app) as client:
+        call_res = client.post("/api/calls", json={"retailer_id": 1}).json()
+        call_id = call_res["session"]["id"]
+
+        with patch("app.telephony.exotel_adapter.synthesize_speech", new=AsyncMock(return_value=SimpleNamespace(ok=False, audio_base64=None, error="skip"))):
+            with client.websocket_connect("/ws/exotel/stream") as ws:
+                ws.send_json({"event": "connected"})
+                ws.send_json(
+                    {
+                        "event": "start",
+                        "start": {
+                            "stream_sid": "STR_DTMF_1",
+                            "call_sid": "EXO_DTMF_1",
+                            "custom_parameters": {"call_id": call_id},
+                            "media_format": {"encoding": "raw", "sample_rate": "8000"},
+                        },
+                    }
+                )
+                ws.send_json({"event": "dtmf", "dtmf": {"digit": "0"}})
+                import time
+                time.sleep(0.08)
+
+        updated = client.get(f"/api/calls/{call_id}").json()
+        assert updated["session"]["status"] == "handoff_requested"
+        assert updated["session"]["handoff_reason"] == "dtmf_zero_pressed"
+
+
+@pytest.mark.asyncio
+async def test_production_hardening_guards_parallel_tools_dedup_locks_and_auth(db_pool, test_settings):
+    import asyncio
+    import time
+    import uuid as _uuid
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from app.agent.prompts import SYSTEM_PROMPT
+    from app.api.rate_limit import InMemoryRateLimiter
+    from app.telemetry_otel import FilteringSpanProcessor, is_polling_span
+
+    # 1. OTel polling filter & FilteringSpanProcessor
+    assert is_polling_span("GET /api/dashboard/overview") is True
+    assert is_polling_span("GET /api/telephony/status") is True
+    assert is_polling_span("GET /api/health") is True
+    assert is_polling_span("GET /api/calls/11111111-1111-1111-1111-111111111111") is True
+    assert is_polling_span("POST /api/calls/11111111-1111-1111-1111-111111111111/turns/text") is False
+    assert is_polling_span("voiceorder.agent_turn") is False
+
+    exporter = InMemorySpanExporter()
+    tp = TracerProvider()
+    tp.add_span_processor(FilteringSpanProcessor(SimpleSpanProcessor(exporter)))
+    tr = tp.get_tracer("test.polling")
+    with tr.start_as_current_span("GET /api/dashboard/overview"):
+        pass
+    with tr.start_as_current_span("voiceorder.agent_turn"):
+        pass
+    exported_names = [s.name for s in exporter.get_finished_spans()]
+    assert "GET /api/dashboard/overview" not in exported_names
+    assert "voiceorder.agent_turn" in exported_names
+
+    # 2. Byte-stable leading system prompt + parallel read-only tools via asyncio.gather
+    seen_system_contents: list[str] = []
+    step = 0
+
+    async def scripted_parallel_ro(**kwargs):
+        nonlocal step
+        step += 1
+        seen_system_contents.append(kwargs["messages"][0]["content"])
+        if step == 1:
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    id="ro_1",
+                                    function=SimpleNamespace(
+                                        name="search_catalogue",
+                                        arguments=json.dumps({"query": "Tata Salt"}),
+                                    ),
+                                ),
+                                SimpleNamespace(
+                                    id="ro_2",
+                                    function=SimpleNamespace(
+                                        name="search_catalogue",
+                                        arguments=json.dumps({"query": "Surf Excel 1kg"}),
+                                    ),
+                                ),
+                            ],
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=20, completion_tokens=10, total_tokens=30),
+            )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Both found.", tool_calls=None))],
+            usage=SimpleNamespace(prompt_tokens=25, completion_tokens=8, total_tokens=33),
+        )
+
+    active_conc = 0
+    max_conc = 0
+
+    async def slow_dispatch(ctx, name, arguments):
+        nonlocal active_conc, max_conc
+        active_conc += 1
+        max_conc = max(max_conc, active_conc)
+        await asyncio.sleep(0.04)
+        active_conc -= 1
+        return {"ok": True, "matches": []}
+
+    ro_call_id = _uuid.uuid4()
+    async with db_pool.connection() as conn:
+        await conn.execute("INSERT INTO call_sessions (id, status) VALUES (%s, 'active')", (ro_call_id,))
+    ro_router = MultiProviderLLMRouter(
+        test_settings,
+        clients={"groq": SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=scripted_parallel_ro)))},
+    )
+    ro_runner = VoiceOrderGraphRunner(pool=db_pool, router=ro_router, settings=test_settings, checkpointer=None)
+    with patch("app.agent.graph.dispatch_tool", side_effect=slow_dispatch):
+        await ro_runner.run_turn(
+            call_id=str(ro_call_id),
+            user_text="Salt and Surf",
+            retailer_context="Identified retailer: Metro Mini Mart",
+        )
+    assert all(sc == SYSTEM_PROMPT for sc in seen_system_contents)
+    assert max_conc == 2  # Proof that read-only tools ran concurrently via asyncio.gather
+
+    # 3. Sequential full-cart wipe guard + direct single-item removal
+    seq_call_id = _uuid.uuid4()
+    async with db_pool.connection() as conn:
+        await conn.execute("INSERT INTO call_sessions (id, status) VALUES (%s, 'active')", (seq_call_id,))
+    ctx_seq = ToolContext(pool=db_pool, call_id=seq_call_id)
+    # Single-item delete succeeds without confirm_clear_all
+    await update_draft_item(ctx_seq, 1, 2)
+    single_del = await update_draft_item(ctx_seq, 1, 0)
+    assert single_del["ok"] is True and single_del["action"] == "removed"
+
+    # Multi-item sequential empty blocks the last removal without confirm_clear_all=True
+    await update_draft_item(ctx_seq, 1, 2)
+    await update_draft_item(ctx_seq, 2, 2)
+    rem_first = await update_draft_item(ctx_seq, 1, 0)
+    assert rem_first["ok"] is True and len(rem_first["draft"]["items"]) == 1
+    rem_last_blocked = await update_draft_item(ctx_seq, 2, 0)
+    assert rem_last_blocked["ok"] is False and rem_last_blocked["error"] == "CONFIRM_CLEAR_ALL_REQUIRED"
+    rem_last_ok = await update_draft_item(ctx_seq, 2, 0, confirm_clear_all=True)
+    assert rem_last_ok["ok"] is True and rem_last_ok["draft"]["items"] == []
+
+    # 4. Tightened confirmation receipt matching
+    confirmed_stub = {
+        "ok": True,
+        "order_id": 12,
+        "total_paise": 13600,
+        "total_inr": "₹136",
+        "items": [
+            {
+                "product_label": "Amul Taaza (Toned Milk, 1L)",
+                "quantity": 1,
+                "count_unit": "packet",
+                "unit_price_paise": 6800,
+                "line_total_paise": 6800,
+            },
+            {
+                "product_label": "Amul Taaza (Toned Milk, 1L)",
+                "quantity": 1,
+                "count_unit": "packet",
+                "unit_price_paise": 6800,
+                "line_total_paise": 6800,
+            },
+        ],
+    }
+    # Hallucinated bare total "3184 रुपये" (without ₹) must override!
+    fixed_bare_wrong = _enforce_authoritative_confirmation_reply(
+        "ऑर्डर #12 कन्फर्म हो गया — 1 और 1 पैकेट, कुल 3184 रुपये।",
+        [{"tool": "confirm_order", "args": {}, "result": confirmed_stub}],
+        "Enabled Languages: hi-IN.",
+    )
+    assert "₹136" in fixed_bare_wrong and "3184" not in fixed_bare_wrong
+
+    # Missing quantity "1" on single-item order where #12 + ₹176 exist must override (no false substring hit)!
+    single_stub = {
+        "ok": True,
+        "order_id": 12,
+        "total_paise": 17600,
+        "total_inr": "₹176",
+        "items": [
+            {
+                "product_label": "Surf Excel (500g)",
+                "quantity": 1,
+                "count_unit": "pack",
+                "unit_price_paise": 17600,
+                "line_total_paise": 17600,
+            }
+        ],
+    }
+    fixed_missing_qty = _enforce_authoritative_confirmation_reply(
+        "Order #12 confirmed — Surf Excel, total ₹176.",
+        [{"tool": "confirm_order", "args": {}, "result": single_stub}],
+        "Target reply language: en-IN",
+    )
+    assert "1 pack" in fixed_missing_qty
+
+    # Valid itemized line-price readback (@ ₹68 = ₹136) stays intact without unnecessary override
+    valid_itemized = "Got it — Order #12 confirmed: 1 + 1 packets Amul Taaza @ ₹68 = ₹136."
+    assert (
+        _enforce_authoritative_confirmation_reply(
+            valid_itemized,
+            [{"tool": "confirm_order", "args": {}, "result": confirmed_stub}],
+            "Target reply language: en-IN",
+        )
+        == valid_itemized
+    )
+
+    # 5. Callback deduplication per (call_id, reason)
+    cb1 = await save_callback_request(ctx_seq, preferred_time="5 PM", reason="Shopkeeper no-answer")
+    cb2 = await save_callback_request(ctx_seq, preferred_time="6 PM", reason="  shopkeeper no-answer ")
+    assert cb1["ok"] is True and cb1["deduplicated"] is False
+    assert cb2["ok"] is True and cb2["deduplicated"] is True and cb2["callback_id"] == cb1["callback_id"]
+
+    # 6. Rate limiter stale pruning
+    rl = InMemoryRateLimiter(max_per_ip_per_min=5, max_turns_per_session=5, session_ttl_seconds=10.0)
+    rl._ip_hits["1.2.3.4"].append(100.0)
+    rl._session_turns["old-call"] = 2
+    rl._session_last_seen["old-call"] = 100.0
+    rl.prune_stale(now=200.0)
+    assert "1.2.3.4" not in rl._ip_hits
+    assert "old-call" not in rl._session_turns
+
+    # 7. REST per-call turn lock, WEBHOOK_SHARED_TOKEN, ADMIN_API_KEY & masked shopkeeper_phone
+    sec_settings = test_settings.model_copy(
+        update={
+            "exotel_account_sid": "sid_1",
+            "exotel_api_key": "key_1",
+            "exotel_api_token": "tok_1",
+            "exotel_exophone": "08047123456",
+            "shopkeeper_phone": "+919900011223",
+            "public_base_url": "https://demo.trycloudflare.com",
+            "webhook_shared_token": "hook-secret-123",
+            "admin_api_key": "admin-secret-456",
+        }
+    )
+
+    app = FastAPI()
+    app.include_router(calls_router)
+    app.include_router(telephony_router)
+    app.state.db_pool = db_pool
+    app.state.settings = sec_settings
+    app.state.llm_router = MultiProviderLLMRouter(sec_settings, clients={})
+    app.state.ws_manager = CallWebSocketManager()
+    app.state.rate_limiter = InMemoryRateLimiter()
+
+    active_rest_turns = 0
+    max_rest_overlap = 0
+
+    async def fake_rest_run_turn(**kwargs):
+        nonlocal active_rest_turns, max_rest_overlap
+        active_rest_turns += 1
+        max_rest_overlap = max(max_rest_overlap, active_rest_turns)
+        await asyncio.sleep(0.05)
+        active_rest_turns -= 1
+        return {
+            "reply_text": "Ok",
+            "active_provider": "groq",
+            "active_model": "openai/gpt-oss-20b",
+            "tool_traces": [],
+            "fallback_events": [],
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "agent_ms": 50,
+            "trace_id": "a" * 32,
+        }
+
+    app.state.graph_runner = SimpleNamespace(run_turn=fake_rest_run_turn)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as ac:
+        c_res = (await ac.post("/api/calls", json={"retailer_id": 1})).json()
+        lock_call_id = c_res["session"]["id"]
+
+        # Concurrent REST turns on same call_id must serialize cleanly (max overlap == 1)
+        r1, r2 = await asyncio.gather(
+            ac.post(f"/api/calls/{lock_call_id}/turns/text", json={"text": "hello 1"}),
+            ac.post(f"/api/calls/{lock_call_id}/turns/text", json={"text": "hello 2"}),
+        )
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert max_rest_overlap == 1
+
+        # WEBHOOK_SHARED_TOKEN enforcement & shopkeeper_phone masking
+        bad_wh = await ac.get(f"/api/telephony/exotel-passthru?CustomField={lock_call_id}")
+        assert bad_wh.status_code == 403
+        good_wh = await ac.get(f"/api/telephony/exotel-passthru?CustomField={lock_call_id}&token=hook-secret-123")
+        assert good_wh.status_code == 200
+        assert good_wh.json()["shopkeeper_phone"] == "+91***1223"
+
+        bad_st = await ac.post("/api/telephony/exotel-status", data={"CustomField": lock_call_id, "Status": "in-progress"})
+        assert bad_st.status_code == 403
+
+        # ADMIN_API_KEY enforcement on /api/telephony/call-out
+        bad_adm = await ac.post("/api/telephony/call-out", json={"phone_number": "+919848011111", "retailer_id": 1})
+        assert bad_adm.status_code == 401
+
+        # 8. Trace ID correlation on call_started, exotel_passthru, exotel_status_callback, and handoff_accepted
+        from app.api import routes_calls as rc_mod, routes_dashboard as rd_mod
+        from app.telephony import exotel_adapter as exo_mod
+        tp_corr = TracerProvider()
+        orig_rc_tr, orig_rd_tr, orig_exo_tr = rc_mod.tracer, rd_mod.tracer, exo_mod.tracer
+        rc_mod.tracer = tp_corr.get_tracer("corr.rc")
+        rd_mod.tracer = tp_corr.get_tracer("corr.rd")
+        exo_mod.tracer = tp_corr.get_tracer("corr.exo")
+        app.include_router(dashboard_router)
+        try:
+            traced_call = (await ac.post("/api/calls", json={"retailer_id": 1})).json()["session"]["id"]
+            await ac.get(f"/api/telephony/exotel-passthru?CustomField={traced_call}&token=hook-secret-123")
+            await ac.post(
+                "/api/telephony/exotel-status?token=hook-secret-123",
+                data={"CustomField": traced_call, "Status": "in-progress"},
+            )
+            await ac.post(f"/api/dashboard/handoffs/{traced_call}/accept")
+            async with db_pool.connection() as conn:
+                evs = await (
+                    await conn.execute(
+                        "SELECT event_type, trace_id FROM call_events WHERE call_id = %s",
+                        (_uuid.UUID(traced_call),),
+                    )
+                ).fetchall()
+            by_type = {e["event_type"]: e["trace_id"] for e in evs}
+            for req_ev in ("call_started", "exotel_passthru", "exotel_status_callback", "handoff_accepted"):
+                assert by_type.get(req_ev), f"Expected non-null trace_id for {req_ev}"
+        finally:
+            rc_mod.tracer, rd_mod.tracer, exo_mod.tracer = orig_rc_tr, orig_rd_tr, orig_exo_tr
