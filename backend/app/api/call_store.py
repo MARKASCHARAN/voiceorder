@@ -1,0 +1,532 @@
+"""Shared call session persistence, 3-language voice routing, and RLS-scoped snapshots."""
+
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi import HTTPException
+from psycopg.types.json import Jsonb
+
+from app.agent.tools import _fetch_order_snapshot
+from app.db.pool import call_scoped_transaction, dashboard_scoped_transaction
+
+_HINGLISH_WORDS = re.compile(
+    r"\b(aur|chahiye|bhej|bhejo|kar\s?do|kitna|kitne|haan|nahi|bhaiya|bhai|namak|cheeni|doodh|sabun|tel|patta|chota|bada|baat|karni|karna|mujhe|mera|aap)\b",
+    re.IGNORECASE,
+)
+_TELUGU_LATIN_WORDS = re.compile(
+    r"\b(kavali|pampandi|pampu|enti|anna|cheppandi|uppu|panchadara|paalu|sabbu|nune|ledhu|ledu|undi|unnayi|chalu)\b",
+    re.IGNORECASE,
+)
+
+SUPPORTED_LANGUAGES = [
+    {"code": "auto", "label": "Auto-Detect (Mirror Caller)"},
+    {"code": "te-IN", "label": "Telugu (తెలుగు)"},
+    {"code": "hi-IN", "label": "Hindi / Hinglish (हिन्दी)"},
+    {"code": "en-IN", "label": "Indian English"},
+]
+
+ALLOWED_LANGUAGE_CODES = {"te-IN", "hi-IN", "en-IN"}
+
+CURATED_BULBUL_V4_VOICES = [
+    {"id": "kavitha_te_conversation", "label": "Kavitha — Telugu Conversational", "lang": "te-IN"},
+    {"id": "pooja_te_conversation", "label": "Pooja — Telugu Warm", "lang": "te-IN"},
+    {"id": "tarun_te_narration", "label": "Tarun — Telugu Male", "lang": "te-IN"},
+    {"id": "shubh_enhi_ads", "label": "Shubh — Hindi/English Balanced", "lang": "hi-IN"},
+    {"id": "simran_enhi_customer", "label": "Simran — Hindi/English Customer Care", "lang": "hi-IN"},
+    {"id": "ishita_enhi_customer", "label": "Ishita — Hindi/English Warm", "lang": "hi-IN"},
+    {"id": "aayan_hi_conversational", "label": "Aayan — Hindi Male Conversational", "lang": "hi-IN"},
+    {"id": "kavya_hi_conversational", "label": "Kavya — Hindi Female Conversational", "lang": "hi-IN"},
+    {"id": "shubh_hi_ecomm", "label": "Shubh — Hindi Order Desk", "lang": "hi-IN"},
+    {"id": "simran_hi_sales", "label": "Simran — Hindi Sales Desk", "lang": "hi-IN"},
+    {"id": "ishita_en_customer", "label": "Ishita — Indian English Warm", "lang": "en-IN"},
+    {"id": "simran_en_customer", "label": "Simran — Indian English Customer", "lang": "en-IN"},
+    {"id": "dev_en_conversational", "label": "Dev — Indian English Male", "lang": "en-IN"},
+]
+
+ALLOWED_VOICE_IDS = {v["id"] for v in CURATED_BULBUL_V4_VOICES}
+VOICES_BY_LANG = {
+    lang: {v["id"] for v in CURATED_BULBUL_V4_VOICES if v["lang"] == lang}
+    for lang in ALLOWED_LANGUAGE_CODES
+}
+
+DEFAULT_LANGUAGE_VOICES = {
+    "te-IN": "kavitha_te_conversation",
+    "hi-IN": "shubh_enhi_ads",
+    "en-IN": "ishita_en_customer",
+}
+
+DEFAULT_AGENT_SETTINGS = {
+    "default_language": "auto",
+    "language_mode": "auto_mirror",
+    "enabled_languages": ["te-IN", "hi-IN", "en-IN"],
+    "tts_speaker": "shubh_enhi_ads",
+    "language_voices": dict(DEFAULT_LANGUAGE_VOICES),
+    "custom_greetings": {},
+    "tts_pace": 1.0,
+    "voice_notes": "",
+    "custom_greeting": "",
+}
+
+
+def _normalize_language_voices(raw: Any) -> dict[str, str]:
+    merged = dict(DEFAULT_LANGUAGE_VOICES)
+    if isinstance(raw, dict):
+        for lang, speaker in raw.items():
+            if lang in ALLOWED_LANGUAGE_CODES and speaker in VOICES_BY_LANG.get(lang, set()):
+                merged[lang] = speaker
+    return merged
+
+
+def _normalize_custom_greetings(raw: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for lang, txt in raw.items():
+            if lang in ALLOWED_LANGUAGE_CODES and isinstance(txt, str) and txt.strip():
+                out[lang] = txt.strip()
+    return out
+
+
+def resolve_voice_for_lang(agent_cfg: dict[str, Any], lang_code: str) -> str:
+    """Select the authentic bulbul:v4-flash persona mapped to lang_code (never mix English voice onto Telugu)."""
+    resolved = lang_code if lang_code in ALLOWED_LANGUAGE_CODES else "hi-IN"
+    lang_voices = agent_cfg.get("language_voices") or {}
+    candidate = lang_voices.get(resolved)
+    if candidate and candidate in VOICES_BY_LANG.get(resolved, set()):
+        return candidate
+    fallback_global = agent_cfg.get("tts_speaker")
+    if fallback_global and fallback_global in VOICES_BY_LANG.get(resolved, set()):
+        return fallback_global
+    return DEFAULT_LANGUAGE_VOICES[resolved]
+
+
+async def get_agent_settings(pool: Any) -> dict[str, Any]:
+    """Load persisted agent voice, language, per-language personas, and custom greetings."""
+    try:
+        async with pool.connection() as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    SELECT default_language, language_mode, enabled_languages,
+                           tts_speaker, language_voices, custom_greetings,
+                           tts_pace, voice_notes, custom_greeting
+                    FROM agent_settings WHERE id = 1
+                    """
+                )
+            ).fetchone()
+        if row:
+            raw_enabled = row.get("enabled_languages") or ["te-IN", "hi-IN", "en-IN"]
+            enabled = (
+                [str(x) for x in raw_enabled if str(x) in ALLOWED_LANGUAGE_CODES]
+                if isinstance(raw_enabled, list)
+                else []
+            )
+            if not enabled:
+                enabled = ["te-IN", "hi-IN", "en-IN"]
+            def_lang = (
+                row["default_language"]
+                if row["default_language"] in {"auto", *ALLOWED_LANGUAGE_CODES}
+                else "auto"
+            )
+            speaker = row["tts_speaker"] if row["tts_speaker"] in ALLOWED_VOICE_IDS else "shubh_enhi_ads"
+            return {
+                "default_language": def_lang,
+                "language_mode": row["language_mode"] or "auto_mirror",
+                "enabled_languages": enabled,
+                "tts_speaker": speaker,
+                "language_voices": _normalize_language_voices(row.get("language_voices")),
+                "custom_greetings": _normalize_custom_greetings(row.get("custom_greetings")),
+                "tts_pace": float(row["tts_pace"] or 1.0),
+                "voice_notes": row["voice_notes"] or "",
+                "custom_greeting": row["custom_greeting"] or "",
+            }
+    except Exception:
+        pass
+    return {
+        **DEFAULT_AGENT_SETTINGS,
+        "language_voices": dict(DEFAULT_LANGUAGE_VOICES),
+        "custom_greetings": {},
+    }
+
+
+async def update_agent_settings(
+    pool: Any,
+    *,
+    default_language: str | None = None,
+    language_mode: str | None = None,
+    enabled_languages: list[str] | None = None,
+    tts_speaker: str | None = None,
+    language_voices: dict[str, str] | None = None,
+    custom_greetings: dict[str, str] | None = None,
+    tts_pace: float | None = None,
+    voice_notes: str | None = None,
+    custom_greeting: str | None = None,
+) -> dict[str, Any]:
+    """Persist updated agent voice, 3-language settings, and per-language personas/greetings."""
+    current = await get_agent_settings(pool)
+    cleaned_enabled = current["enabled_languages"]
+    if enabled_languages is not None:
+        valid = [str(x).strip() for x in enabled_languages if str(x).strip() in ALLOWED_LANGUAGE_CODES]
+        if valid:
+            cleaned_enabled = list(dict.fromkeys(valid))
+
+    candidate_def = (
+        default_language if default_language is not None else current["default_language"]
+    ).strip() or "auto"
+    if candidate_def not in {"auto", *ALLOWED_LANGUAGE_CODES}:
+        candidate_def = "auto"
+
+    merged_voices = dict(current["language_voices"])
+    if language_voices is not None:
+        for lang, sp in language_voices.items():
+            if lang in ALLOWED_LANGUAGE_CODES and sp in VOICES_BY_LANG.get(lang, set()):
+                merged_voices[lang] = sp
+
+    merged_greetings = dict(current["custom_greetings"])
+    if custom_greetings is not None:
+        for lang, txt in custom_greetings.items():
+            if lang in ALLOWED_LANGUAGE_CODES:
+                cleaned_txt = (txt or "").strip()
+                if cleaned_txt:
+                    merged_greetings[lang] = cleaned_txt
+                else:
+                    merged_greetings.pop(lang, None)
+
+    candidate_speaker = (
+        tts_speaker if tts_speaker is not None else current["tts_speaker"]
+    ).strip() or "shubh_enhi_ads"
+    if candidate_speaker not in ALLOWED_VOICE_IDS:
+        candidate_speaker = "shubh_enhi_ads"
+
+    merged = {
+        "default_language": candidate_def,
+        "language_mode": language_mode if language_mode in ("auto_mirror", "fixed") else current["language_mode"],
+        "enabled_languages": cleaned_enabled,
+        "tts_speaker": candidate_speaker,
+        "language_voices": _normalize_language_voices(merged_voices),
+        "custom_greetings": _normalize_custom_greetings(merged_greetings),
+        "tts_pace": max(0.5, min(2.0, float(tts_pace if tts_pace is not None else current["tts_pace"]))),
+        "voice_notes": voice_notes if voice_notes is not None else current["voice_notes"],
+        "custom_greeting": custom_greeting if custom_greeting is not None else current["custom_greeting"],
+    }
+    async with pool.connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO agent_settings (
+                id, default_language, language_mode, enabled_languages,
+                tts_speaker, language_voices, custom_greetings,
+                tts_pace, voice_notes, custom_greeting, updated_at
+            )
+            VALUES (
+                1, %(default_language)s, %(language_mode)s, %(enabled_languages)s,
+                %(tts_speaker)s, %(language_voices)s, %(custom_greetings)s,
+                %(tts_pace)s, %(voice_notes)s, %(custom_greeting)s, NOW()
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                default_language = EXCLUDED.default_language,
+                language_mode = EXCLUDED.language_mode,
+                enabled_languages = EXCLUDED.enabled_languages,
+                tts_speaker = EXCLUDED.tts_speaker,
+                language_voices = EXCLUDED.language_voices,
+                custom_greetings = EXCLUDED.custom_greetings,
+                tts_pace = EXCLUDED.tts_pace,
+                voice_notes = EXCLUDED.voice_notes,
+                custom_greeting = EXCLUDED.custom_greeting,
+                updated_at = NOW()
+            """,
+            {
+                **merged,
+                "enabled_languages": Jsonb(merged["enabled_languages"]),
+                "language_voices": Jsonb(merged["language_voices"]),
+                "custom_greetings": Jsonb(merged["custom_greetings"]),
+            },
+        )
+    return merged
+
+
+def resolve_stt_language_hint(
+    agent_cfg: dict[str, Any],
+    retailer_or_session_lang: str | None = None,
+) -> str:
+    """Choose optimal Sarvam saaras:v4 language hint across Telugu, Hindi/Hinglish, and English."""
+    default_lang = agent_cfg.get("default_language", "auto")
+    enabled = [x for x in (agent_cfg.get("enabled_languages") or []) if x in ALLOWED_LANGUAGE_CODES]
+    indic_enabled = [x for x in enabled if x != "en-IN"]
+
+    if default_lang in ALLOWED_LANGUAGE_CODES:
+        return default_lang
+    if len(indic_enabled) == 1:
+        return indic_enabled[0]
+    if enabled == ["en-IN"]:
+        return "en-IN"
+    if retailer_or_session_lang in enabled:
+        return retailer_or_session_lang
+    return "unknown"
+
+
+def infer_text_language(text: str, fallback_lang: str = "hi-IN") -> str:
+    """Detect Telugu, Hindi/Hinglish, or Indian English cleanly."""
+    if any("\u0c00" <= ch <= "\u0c7f" for ch in text) or _TELUGU_LATIN_WORDS.search(text):
+        return "te-IN"
+    if any("\u0900" <= ch <= "\u097f" for ch in text) or _HINGLISH_WORDS.search(text):
+        return "hi-IN"
+    if text.strip():
+        return "en-IN"
+    return fallback_lang if fallback_lang in ALLOWED_LANGUAGE_CODES else "hi-IN"
+
+
+async def get_last_confirmed_order_summary(pool: Any, retailer_id: int | None) -> str | None:
+    """Read-only lookup of a retailer's latest confirmed order summary (never writes to current cart)."""
+    if not retailer_id:
+        return None
+    try:
+        async with dashboard_scoped_transaction(pool) as conn:
+            order = await (
+                await conn.execute(
+                    """
+                    SELECT id, total_paise FROM orders
+                    WHERE retailer_id = %s AND status = 'confirmed'
+                    ORDER BY confirmed_at DESC NULLS LAST, id DESC
+                    LIMIT 1
+                    """,
+                    (retailer_id,),
+                )
+            ).fetchone()
+            if not order:
+                return None
+            items = await (
+                await conn.execute(
+                    "SELECT product_label, quantity FROM order_items WHERE order_id = %s ORDER BY id ASC LIMIT 2",
+                    (order["id"],),
+                )
+            ).fetchall()
+        if not items:
+            return None
+        parts = [f"{it['quantity']} {it['product_label']}" for it in items]
+        return ", ".join(parts)
+    except Exception:
+        return None
+
+
+def greeting_for_retailer(
+    retailer: dict[str, Any] | None,
+    agent_cfg: dict[str, Any] | None = None,
+    last_order_summary: str | None = None,
+    direction: str = "inbound",
+) -> tuple[str, str]:
+    """Generate crisp, natural inbound/outbound wholesale greeting across Telugu, Hindi, or English."""
+    cfg = agent_cfg or DEFAULT_AGENT_SETTINGS
+    configured_lang = cfg.get("default_language", "auto")
+    enabled = [x for x in (cfg.get("enabled_languages") or ["te-IN", "hi-IN", "en-IN"]) if x in ALLOWED_LANGUAGE_CODES]
+    retailer_lang = (retailer or {}).get("preferred_lang")
+
+    if configured_lang in ALLOWED_LANGUAGE_CODES:
+        lang = configured_lang
+    elif retailer_lang in enabled:
+        lang = retailer_lang
+    elif enabled:
+        lang = "hi-IN" if "hi-IN" in enabled else enabled[0]
+    else:
+        lang = "hi-IN"
+
+    per_lang_custom = (cfg.get("custom_greetings") or {}).get(lang, "").strip()
+    if per_lang_custom:
+        return per_lang_custom, lang
+    custom = (cfg.get("custom_greeting") or "").strip()
+    if custom:
+        return custom, lang
+
+    shop = (retailer or {}).get("shop_name", "").strip()
+    contact = (retailer or {}).get("contact_name", "").strip()
+    is_outbound = direction == "outbound"
+
+    if lang == "te-IN":
+        if not shop:
+            return "నమస్కారం, VoiceOrder AI ఆర్డర్ డెస్క్ నుండి మాట్లాడుతున్నాను, కాల్ రికార్డ్ అవుతోంది. మీ షాప్ పేరు చెబుతారా?", "te-IN"
+        if is_outbound:
+            return "నమస్కారం! హోల్‌సేల్ డెస్క్ నుండి AI అసిస్టెంట్ మాట్లాడుతున్నాను, కాల్ రికార్డ్ అవుతోంది. ఇప్పుడు ఆర్డర్ చెబుతారా?", "te-IN"
+        return f"నమస్కారం, {shop}! ఇది VoiceOrder AI కాల్, రికార్డ్ అవుతోంది. చెప్పండి, ఈరోజు ఏమి పంపాలి?", "te-IN"
+
+    if lang == "hi-IN":
+        if not shop:
+            return "नमस्ते, VoiceOrder AI ऑर्डर डेस्क से बात हो रही है, कॉल रिकॉर्ड हो रही है। आपकी दुकान का नाम बता देंगे?", "hi-IN"
+        if is_outbound:
+            greet_name = f" {contact}" if contact else ""
+            return f"नमस्ते{greet_name}! होलसेल डेस्क से AI असिस्टेंट बोल रहा हूँ, कॉल रिकॉर्ड हो रही है। अभी ऑर्डर लिखवाएँगे?", "hi-IN"
+        return f"नमस्ते, {shop} — यह VoiceOrder की रिकॉर्डेड AI कॉल है। बताइए, आज क्या भेजना है?", "hi-IN"
+
+    # Indian English (en-IN)
+    if not shop:
+        return "Hi, this is VoiceOrder's AI order desk — this call is recorded. Which shop am I speaking with?", "en-IN"
+    if is_outbound:
+        return f"Hi, wholesale desk for {shop} — AI assistant here, call is recorded. Ready to order?", "en-IN"
+    return f"Hi {shop}, VoiceOrder AI here — this call is recorded. What do you need today?", "en-IN"
+
+
+def build_agent_call_context(
+    session: dict[str, Any],
+    agent_cfg: dict[str, Any],
+    turn_lang: str,
+) -> str:
+    """Build per-turn trusted runtime Call Context scoped to Telugu, Hindi/Hinglish, and English."""
+    parts: list[str] = []
+    if session.get("shop_name"):
+        parts.append(f"Identified retailer: {session['shop_name']} (phone {session.get('caller_phone')}).")
+    else:
+        parts.append("Caller is currently unidentified; ask for shop name or phone if helpful.")
+
+    default_lang = agent_cfg.get("default_language", "auto")
+    lang_mode = agent_cfg.get("language_mode", "auto_mirror")
+    enabled = [x for x in (agent_cfg.get("enabled_languages") or ["te-IN", "hi-IN", "en-IN"]) if x in ALLOWED_LANGUAGE_CODES]
+    if not enabled:
+        enabled = ["te-IN", "hi-IN", "en-IN"]
+    parts.append(f"Enabled Languages: {', '.join(enabled)}.")
+
+    if lang_mode == "fixed" and default_lang in ALLOWED_LANGUAGE_CODES:
+        parts.append(
+            f"Language Mode: fixed. Target reply language: {default_lang}. ALWAYS reply in {default_lang}."
+        )
+    else:
+        effective_turn_lang = turn_lang if turn_lang in enabled else enabled[0]
+        parts.append(
+            f"Language Mode: auto_mirror. Current caller utterance language detected: {effective_turn_lang}. Always reply in the caller's latest turn language (must be one of Enabled Languages)."
+        )
+
+    notes = (agent_cfg.get("voice_notes") or "").strip()
+    if notes:
+        parts.append(f"Custom Voice Notes from Wholesaler: {notes}")
+    if session.get("last_confirmed_order"):
+        parts.append(f"Previous confirmed order available via get_last_confirmed_order (read-only): {session['last_confirmed_order']}.")
+    return " ".join(parts)
+
+
+async def append_transcript_entries(
+    pool: Any,
+    call_id: uuid.UUID,
+    entries: list[dict[str, Any]],
+) -> None:
+    """Append structured transcript entries atomically to call_sessions.transcript_json."""
+    if not entries:
+        return
+    stamped = []
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for entry in entries:
+        item = dict(entry)
+        item.setdefault("created_at", now_iso)
+        stamped.append(item)
+
+    async with pool.connection() as conn:
+        await conn.execute(
+            """
+            UPDATE call_sessions
+            SET transcript_json = COALESCE(transcript_json, '[]'::jsonb) || %s::jsonb
+            WHERE id = %s
+            """,
+            (Jsonb(stamped), call_id),
+        )
+
+
+async def abandon_open_drafts_for_call(pool: Any, call_id: uuid.UUID) -> int:
+    """Transition any lingering draft/awaiting_confirmation order on this call to 'abandoned'."""
+    async with call_scoped_transaction(pool, call_id) as conn:
+        cur = await conn.execute(
+            """
+            UPDATE orders
+            SET status = 'abandoned'
+            WHERE call_id = %s AND status IN ('draft', 'awaiting_confirmation')
+            RETURNING id
+            """,
+            (call_id,),
+        )
+        rows = await cur.fetchall()
+    return len(rows)
+
+
+async def load_call_bundle(pool: Any, call_id: uuid.UUID) -> dict[str, Any]:
+    """Load call session snapshot and strictly RLS-scoped active order, callbacks, and events."""
+    async with pool.connection() as conn:
+        session = await (
+            await conn.execute(
+                """
+                SELECT cs.*, r.shop_name, r.phone AS retailer_phone, r.preferred_lang, r.typical_items_note
+                FROM call_sessions cs
+                LEFT JOIN retailers r ON r.id = cs.retailer_id
+                WHERE cs.id = %s
+                """,
+                (call_id,),
+            )
+        ).fetchone()
+        if not session:
+            raise HTTPException(status_code=404, detail="Call session not found")
+
+        callbacks = await (
+            await conn.execute(
+                "SELECT * FROM callback_requests WHERE call_id = %s ORDER BY id DESC",
+                (call_id,),
+            )
+        ).fetchall()
+
+    async with call_scoped_transaction(pool, call_id) as conn:
+        order = await (
+            await conn.execute(
+                "SELECT id FROM orders WHERE call_id = %s ORDER BY id DESC LIMIT 1",
+                (call_id,),
+            )
+        ).fetchone()
+        draft = await _fetch_order_snapshot(conn, order["id"]) if order else None
+
+        events = await (
+            await conn.execute(
+                "SELECT id, trace_id, event_type, severity, payload_json, created_at FROM call_events WHERE call_id = %s ORDER BY id ASC",
+                (call_id,),
+            )
+        ).fetchall()
+
+    last_confirmed_summary = await get_last_confirmed_order_summary(pool, session["retailer_id"])
+    return {
+        "session": {
+            "id": str(session["id"]),
+            "retailer_id": session["retailer_id"],
+            "shop_name": session["shop_name"],
+            "caller_phone": session["caller_phone"] or session["retailer_phone"],
+            "last_confirmed_order": last_confirmed_summary,
+            "direction": session.get("direction") or "web",
+            "exotel_call_sid": session.get("exotel_call_sid"),
+            "exotel_stream_sid": session.get("exotel_stream_sid"),
+            "language": session["language"],
+            "status": session["status"],
+            "handoff_reason": session["handoff_reason"],
+            "handoff_summary": session["handoff_summary_json"],
+            "active_llm_provider": session["active_llm_provider"],
+            "stt_failure_count": session["stt_failure_count"],
+            "sim_flags": session["sim_flags_json"] or {},
+            "transcript": session.get("transcript_json") or [],
+            "started_at": session["started_at"].isoformat() if session["started_at"] else None,
+            "ended_at": session["ended_at"].isoformat() if session["ended_at"] else None,
+        },
+        "draft": draft,
+        "callbacks": [
+            {
+                "id": cb["id"],
+                "preferred_time": cb["preferred_time"],
+                "reason": cb["reason"],
+                "status": cb["status"],
+                "created_at": cb["created_at"].isoformat(),
+            }
+            for cb in callbacks
+        ],
+        "events": [
+            {
+                "id": ev["id"],
+                "trace_id": ev["trace_id"],
+                "event_type": ev["event_type"],
+                "severity": ev["severity"],
+                "payload": ev["payload_json"],
+                "created_at": ev["created_at"].isoformat(),
+            }
+            for ev in events
+        ],
+    }
