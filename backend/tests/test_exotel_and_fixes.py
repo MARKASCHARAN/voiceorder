@@ -1332,7 +1332,7 @@ async def test_cartesia_voices_discovery_and_synthesis_fallback(test_settings):
 
     captured_tts_payloads: list[dict] = []
     fake_wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
-    sarvam_b64 = base64.b64encode(fake_wav).decode("ascii")
+    expected_b64 = base64.b64encode(fake_wav).decode("ascii")
     cartesia_should_fail = {"flag": False}
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -1345,9 +1345,7 @@ async def test_cartesia_voices_discovery_and_synthesis_fallback(test_settings):
             if cartesia_should_fail["flag"]:
                 return httpx.Response(500, json={"error": "upstream error"})
             return httpx.Response(200, content=fake_wav, headers={"Content-Type": "audio/wav"})
-        if req.url.host == "api.sarvam.ai":
-            return httpx.Response(200, json={"audios": [sarvam_b64]})
-        raise AssertionError(f"Unexpected URL: {req.url}")
+        raise AssertionError(f"Sarvam TTS should not be called; unexpected URL: {req.url}")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
         catalog = await list_cartesia_voices(cart_settings, http_client=mock_client, force_refresh=True)
@@ -1366,12 +1364,10 @@ async def test_cartesia_voices_discovery_and_synthesis_fallback(test_settings):
             speech_sample_rate=16000,
             pace=2.0,
             http_client=mock_client,
-            tts_provider="auto",
-            cartesia_voice_id="uuid-sindhu",
         )
         assert tts_ok.ok is True
         assert tts_ok.provider == "cartesia:sonic-3.6"
-        assert tts_ok.audio_base64 == sarvam_b64
+        assert tts_ok.audio_base64 == expected_b64
         payload = captured_tts_payloads[-1]
         assert payload["model_id"] == "sonic-3.6"
         assert payload["language"] == "te"
@@ -1389,9 +1385,9 @@ async def test_cartesia_voices_discovery_and_synthesis_fallback(test_settings):
             tts_provider="cartesia",
             cartesia_voice_id="uuid-rohan",
         )
-        assert tts_fallback.ok is True
-        assert tts_fallback.provider == cart_settings.sarvam_tts_model
-        assert tts_fallback.audio_base64 == sarvam_b64
+        assert tts_fallback.ok is False
+        assert tts_fallback.provider == "browser_speech_synthesis"
+        assert "upstream error" in (tts_fallback.error or "")
 
     clear_cartesia_voice_cache()
 
@@ -1496,7 +1492,7 @@ async def test_cartesia_agent_settings_api_and_backchannel_cache(db_pool, test_s
     finally:
         async with db_pool.connection() as conn:
             await conn.execute(
-                "UPDATE agent_settings SET tts_provider = 'auto', cartesia_voices = '{}'::jsonb WHERE id = 1"
+                "UPDATE agent_settings SET tts_provider = 'cartesia', cartesia_voices = '{}'::jsonb WHERE id = 1"
             )
         clear_cartesia_voice_cache()
         clear_backchannel_cache()
