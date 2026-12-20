@@ -1353,6 +1353,9 @@ async def test_cartesia_voices_discovery_and_synthesis_fallback(test_settings):
         ids = {v["id"] for v in catalog["voices"]}
         assert "uuid-pierre" not in ids
         assert {"uuid-charan", "uuid-sindhu", "uuid-rohan", "uuid-sagar"}.issubset(ids)
+        assert {v["id"] for v in catalog["voices_by_lang"]["te-IN"]} == {"uuid-charan", "uuid-sindhu"}
+        assert {v["id"] for v in catalog["voices_by_lang"]["hi-IN"]} == {"uuid-rohan"}
+        assert {"uuid-sagar", "uuid-rohan"}.issubset({v["id"] for v in catalog["voices_by_lang"]["en-IN"]})
         assert catalog["recommended_defaults"]["te-IN"] == "uuid-sindhu"
         assert catalog["recommended_defaults"]["hi-IN"] == "uuid-rohan"
 
@@ -1483,6 +1486,8 @@ async def test_cartesia_agent_settings_api_and_backchannel_cache(db_pool, test_s
                 pjson = preview.json()
                 assert pjson["ok"] is True
                 assert pjson["tts_provider"] == "cartesia:sonic-3.6"
+                assert pjson["voice_id"] == "uuid-charan"
+                assert pjson["voice_name"] == "Charan (Male)"
 
                 # Unconfigured Cartesia key gracefully returns configured=False
                 app.state.settings = api_settings.model_copy(update={"cartesia_api_key": ""})
