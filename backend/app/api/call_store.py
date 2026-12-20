@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from psycopg.types.json import Jsonb
 
 from app.agent.tools import _fetch_order_snapshot
-from app.db.pool import call_scoped_transaction, dashboard_scoped_transaction
+from app.db.pool import call_scoped_transaction, dashboard_scoped_transaction, format_paise_inr
 
 _HINGLISH_WORDS = re.compile(
     r"\b(aur|chahiye|bhej|bhejo|kar\s?do|kitna|kitne|haan|nahi|bhaiya|bhai|namak|cheeni|doodh|sabun|tel|patta|chota|bada|baat|karni|karna|mujhe|mera|aap|kya|hai|batao|bata|dena)\b",
@@ -435,10 +435,62 @@ def greeting_for_retailer(
     return f"Hi {shop}, VoiceOrder AI here — this call is recorded. What do you need today?", "en-IN"
 
 
+def format_live_state_context_line(
+    call_status: str | None,
+    draft: dict[str, Any] | None,
+) -> str:
+    """Build compact authoritative 1-line Postgres call + cart snapshot for trailing turn context."""
+    c_status = (call_status or "active").strip()
+    d = draft or {}
+    order_id = d.get("order_id")
+    o_status = d.get("status") or "draft"
+    items = d.get("items") or []
+    total_inr = str(d.get("total_inr") or "₹0")
+    if items:
+        compact_items = ", ".join(
+            f"{it['quantity']} × {it['product_label']} = {it.get('line_total_inr') or format_paise_inr(int(it.get('line_total_paise') or 0))}"
+            for it in items
+        )
+        items_desc = f"{len(items)} ({compact_items})"
+    else:
+        items_desc = "0"
+    return (
+        f"Live DB State: call_status={c_status} | order_id={order_id if order_id is not None else 'none'} "
+        f"| order_status={o_status} | items={items_desc} | total={total_inr}"
+    )
+
+
+async def load_live_state_context_line(
+    pool: Any,
+    call_id: uuid.UUID,
+    order_id: int | None = None,
+) -> str:
+    """Fetch authoritative live call_status + active order snapshot from Postgres."""
+    async with call_scoped_transaction(pool, call_id) as conn:
+        sess = await (
+            await conn.execute("SELECT status FROM call_sessions WHERE id = %s", (call_id,))
+        ).fetchone()
+        order = await (
+            await conn.execute(
+                """
+                SELECT id FROM orders
+                WHERE call_id = %s
+                  AND (%s::bigint IS NULL OR id = %s)
+                  AND status IN ('draft', 'awaiting_confirmation', 'human_review', 'confirmed')
+                ORDER BY id DESC LIMIT 1
+                """,
+                (call_id, order_id, order_id),
+            )
+        ).fetchone()
+        snapshot = await _fetch_order_snapshot(conn, order["id"], call_id=call_id) if order else None
+    return format_live_state_context_line((sess or {}).get("status"), snapshot)
+
+
 def build_agent_call_context(
     session: dict[str, Any],
     agent_cfg: dict[str, Any],
     turn_lang: str,
+    draft: dict[str, Any] | None = None,
 ) -> str:
     """Build per-turn trusted runtime Call Context scoped to Telugu, Hindi/Hinglish, and English."""
     parts: list[str] = []
@@ -461,8 +513,11 @@ def build_agent_call_context(
     else:
         effective_turn_lang = turn_lang if turn_lang in enabled else enabled[0]
         parts.append(
-            f"Language Mode: auto_mirror. Current caller utterance language detected: {effective_turn_lang}. Always reply in the caller's latest turn language (must be one of Enabled Languages)."
+            f"Language Mode: auto_mirror. Current caller utterance language detected: {effective_turn_lang}. "
+            f"STRICTLY mirror this current turn's language ({effective_turn_lang}) unless the caller explicitly asked to switch/lock another language."
         )
+    if draft is not None:
+        parts.append(format_live_state_context_line(session.get("status"), draft))
 
     notes = (agent_cfg.get("voice_notes") or "").strip()
     if notes:

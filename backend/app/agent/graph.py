@@ -19,6 +19,7 @@ from psycopg_pool import AsyncConnectionPool
 from app.agent.llm_router import AllProvidersFailedError, MultiProviderLLMRouter
 from app.agent.prompts import SYSTEM_PROMPT
 from app.agent.tools import TOOL_SCHEMAS, ToolContext, dispatch_tool, get_current_draft
+from app.api.call_store import load_live_state_context_line
 from app.config import Settings
 from app.db.pool import call_scoped_transaction
 from app.logging_setup import get_logger
@@ -255,8 +256,13 @@ class VoiceOrderGraphRunner:
                 (call_uuid, trace_id, event_type, severity, Jsonb(payload)),
             )
 
-    async def _agent_reason_node(self, state: AgentState) -> dict[str, Any]:
+    async def _agent_reason_node(
+        self,
+        state: AgentState,
+        config: RunnableConfig,
+    ) -> dict[str, Any]:
         call_id = state["call_id"]
+        cfg = (config or {}).get("configurable") or {}
         iteration = state.get("turn_iterations", 0)
         max_iters = self.settings.max_tool_iterations_per_turn
         total_tools = state.get("total_tool_calls", 0)
@@ -275,10 +281,17 @@ class VoiceOrderGraphRunner:
             and not already_confirmed_in_turn
             and not already_ended_in_turn
         )
+        live_state_line = await load_live_state_context_line(
+            self.pool,
+            uuid.UUID(call_id),
+            order_id=cfg.get("order_id"),
+        )
         # Byte-stable leading system message + static tools prefix; push volatile state to the tail
         volatile_parts: list[str] = []
         if state.get("retailer_context"):
             volatile_parts.append(f"Current Call Context:\n{state['retailer_context']}")
+        if "Live DB State:" not in (state.get("retailer_context") or ""):
+            volatile_parts.append(live_state_line)
         if already_confirmed_in_turn:
             volatile_parts.append(
                 "Order is CONFIRMED and locked in DB. State ONLY the authoritative items, count_unit, "

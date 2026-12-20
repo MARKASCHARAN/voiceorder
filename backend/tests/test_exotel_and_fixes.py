@@ -1651,3 +1651,79 @@ async def test_session_fbb3a656_stt_unknown_phonetic_categories_prefix_and_groq_
     assert groq_seen_kwargs[0].get("reasoning_effort") == "low"
     assert groq_seen_kwargs[1].get("temperature") == 0.0
     assert groq_seen_kwargs[1].get("parallel_tool_calls") is False
+
+
+
+@pytest.mark.asyncio
+async def test_session_317a9c1b_live_state_human_review_and_beverages_lookup(db_pool, test_settings):
+    import uuid as _uuid
+    from app.agent.prompts import SYSTEM_PROMPT
+    from app.api.call_store import build_agent_call_context
+
+    # (a) search_catalogue("beverages") returns actual Beverages SKUs (no coffee)
+    cid = _uuid.uuid4()
+    async with db_pool.connection() as conn:
+        await conn.execute("INSERT INTO call_sessions (id, status) VALUES (%s, 'active')", (cid,))
+    ctx = ToolContext(pool=db_pool, call_id=cid)
+
+    bev = await search_catalogue(ctx, "beverages")
+    assert bev["ok"] is True
+    assert bev["count"] == 2
+    bev_names = {m["name"] for m in bev["matches"]}
+    assert bev_names == {"Tata Tea Gold", "Red Label"}
+    assert all("coffee" not in m["label"].lower() for m in bev["matches"])
+
+    bev_hin = await search_catalogue(ctx, "beverages mein kya kya hai")
+    assert {m["name"] for m in bev_hin["matches"]} == {"Tata Tea Gold", "Red Label"}
+
+    # (b) Add item then escalate -> order enters human_review and prepare_order_readback strictly rejects
+    taaza = await search_catalogue(ctx, "Amul Taaza 1L")
+    pid = taaza["matches"][0]["product_id"]
+    await update_draft_item(ctx, pid, 2)
+    await request_human_handoff(ctx, reason="price_dispute", summary="Caller wants discount")
+
+    rb_blocked = await prepare_order_readback(ctx)
+    assert rb_blocked["ok"] is False
+    assert rb_blocked["error"] == "ORDER_IN_HUMAN_REVIEW"
+    assert len(rb_blocked["draft"]["items"]) == 1
+    assert rb_blocked["draft"]["total_inr"] == "₹136"
+
+    # Also verify human_connected status reflects inside trailing turn context while SYSTEM_PROMPT stays byte-stable
+    async with db_pool.connection() as conn:
+        await conn.execute("UPDATE call_sessions SET status = 'human_connected' WHERE id = %s", (cid,))
+
+    seen_messages: list[list[dict]] = []
+
+    async def scripted_ctx_capture(**kwargs):
+        seen_messages.append(kwargs["messages"])
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="You're already connected to the shopkeeper to finalize your ₹136 order.", tool_calls=None))],
+            usage=SimpleNamespace(prompt_tokens=150, completion_tokens=20, total_tokens=170),
+        )
+
+    router = MultiProviderLLMRouter(
+        test_settings,
+        clients={"groq": SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=scripted_ctx_capture)))},
+    )
+    runner = VoiceOrderGraphRunner(pool=db_pool, router=router, settings=test_settings, checkpointer=None)
+    ret_ctx = build_agent_call_context(
+        {"shop_name": "Sri Lakshmi Kirana", "caller_phone": "+919848011111", "status": "human_connected"},
+        {"default_language": "auto", "language_mode": "auto_mirror", "enabled_languages": ["te-IN", "hi-IN", "en-IN"]},
+        "en-IN",
+    )
+    res = await runner.run_turn(
+        call_id=str(cid),
+        user_text="What items are in my cart right now?",
+        retailer_context=ret_ctx,
+    )
+    assert "shopkeeper" in res["reply_text"]
+    assert len(seen_messages) == 1
+    sent = seen_messages[0]
+    assert sent[0] == {"role": "system", "content": SYSTEM_PROMPT}
+    tail_user = sent[-1]["content"]
+    assert "Live DB State:" in tail_user
+    assert "call_status=human_connected" in tail_user
+    assert "order_status=human_review" in tail_user
+    assert "2 × Amul Taaza (Toned Milk, 1L) = ₹136" in tail_user
+    assert "total=₹136" in tail_user
+    assert "STRICTLY mirror this current turn's language (en-IN)" in tail_user

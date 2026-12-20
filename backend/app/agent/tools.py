@@ -515,6 +515,23 @@ _OVERVIEW_QUERY_TOKENS = {
 }
 
 
+_CATEGORY_SYNONYMS = {
+    "beverage": "beverages",
+    "drink": "beverages",
+    "drinks": "beverages",
+    "chai": "beverages",
+    "oil": "cooking oil",
+    "oils": "cooking oil",
+    "detergents": "detergent",
+    "soap": "personal care",
+    "soaps": "personal care",
+    "toothpaste": "personal care",
+    "biscuit": "biscuits",
+    "noodles": "instant food",
+    "staple": "staples",
+}
+
+
 async def search_catalogue(ctx: ToolContext, query: str) -> dict[str, Any]:
     """Search active wholesale FMCG SKUs or return real category overview on broad browse queries."""
     outage = await _check_outage_with_bounded_retry(ctx, "search_catalogue")
@@ -527,7 +544,14 @@ async def search_catalogue(ctx: ToolContext, query: str) -> dict[str, Any]:
 
     q_tokens = _tokenize(q)
     core_tokens = [t for t in q_tokens if t not in _PACKAGING_NOISE_TOKENS] or q_tokens
-    q_core = " ".join(core_tokens)
+    non_overview_tokens = [
+        t
+        for t in core_tokens
+        if t not in _OVERVIEW_QUERY_TOKENS and t not in {"mein", "me", "hai", "hain", "lo", "unna", "unnayi", "enti", "ke", "ka", "ki"}
+    ]
+    match_tokens = non_overview_tokens or core_tokens
+    q_core = " ".join(match_tokens)
+    synonym_cat = _CATEGORY_SYNONYMS.get(q_core)
     async with ctx.pool.connection() as conn:
         rows = await (
             await conn.execute(
@@ -550,6 +574,8 @@ async def search_catalogue(ctx: ToolContext, query: str) -> dict[str, Any]:
             score = 0
             if q == name_l or q_core == name_l or q in aliases_l or q_core in aliases_l:
                 score += 120
+            if q_core == cat_l or cat_l in match_tokens or synonym_cat == cat_l or any(_CATEGORY_SYNONYMS.get(t) == cat_l for t in match_tokens):
+                score += 140
             if q_core in f"{name_l} {unit_l}":
                 score += 80
             elif q_core in variant_l:
@@ -557,13 +583,13 @@ async def search_catalogue(ctx: ToolContext, query: str) -> dict[str, Any]:
                 score += 20
             if q in full_text or q_core in full_text:
                 score += 50
-            if brand_l in core_tokens:
+            if brand_l in match_tokens:
                 score += 90
             if unit_l in q_tokens or unit_l in q.replace(" ", ""):
                 score += 120
 
-            matched_tokens = sum(1 for tok in core_tokens if tok in full_text)
-            if core_tokens and matched_tokens == len(core_tokens):
+            matched_tokens = sum(1 for tok in match_tokens if tok in full_text)
+            if match_tokens and matched_tokens == len(match_tokens):
                 score += 60 + matched_tokens * 10
             elif matched_tokens > 0:
                 score += matched_tokens * 15
@@ -904,6 +930,18 @@ async def prepare_order_readback(ctx: ToolContext, delivery_note: str = "") -> d
                 "error": "ORDER_ALREADY_CONFIRMED",
                 "order_id": latest["id"],
                 "message": "Order is already confirmed; do not call prepare_order_readback again.",
+            }
+        if latest and latest["status"] == "human_review":
+            snapshot = await _fetch_order_snapshot(conn, latest["id"], call_id=ctx.call_id)
+            return {
+                "ok": False,
+                "error": "ORDER_IN_HUMAN_REVIEW",
+                "order_id": latest["id"],
+                "draft": snapshot,
+                "message": (
+                    "Order is in human_review awaiting shopkeeper approval. "
+                    "Do NOT ask for confirmation or promise to confirm/send a receipt; tell the caller the shopkeeper handles finalizing it."
+                ),
             }
 
         order = await (
