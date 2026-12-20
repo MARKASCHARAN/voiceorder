@@ -8,9 +8,10 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
-from app.agent.tools import ToolContext, request_human_handoff, save_callback_request
+from app.agent.tools import ToolContext, request_human_handoff, save_callback_request, update_draft_item
 from app.api.call_store import (
     abandon_open_drafts_for_call,
     append_transcript_entries,
@@ -25,6 +26,7 @@ from app.api.call_store import (
 from app.api.schemas import (
     CallbackRequestCreate,
     CreateCallRequest,
+    DraftItemSetRequest,
     RetailerLanguageUpdateRequest,
     SimulationFlagsRequest,
     TextTurnRequest,
@@ -105,7 +107,14 @@ async def list_retailers(request: Request) -> dict[str, Any]:
     pool = request.app.state.db_pool
     async with pool.connection() as conn:
         rows = await (
-            await conn.execute("SELECT id, shop_name, phone, preferred_lang, typical_items_note FROM retailers ORDER BY id")
+            await conn.execute(
+                """
+                SELECT id, shop_name, contact_name, phone, preferred_lang,
+                       drug_license_no, drug_license_status, typical_items_note
+                FROM retailers
+                ORDER BY id
+                """
+            )
         ).fetchall()
     return {"retailers": rows}
 
@@ -135,7 +144,14 @@ async def list_products(request: Request) -> dict[str, Any]:
     async with pool.connection() as conn:
         rows = await (
             await conn.execute(
-                "SELECT id, name, brand, variant, unit, category, price_paise, stock, is_active FROM products ORDER BY category, name, id"
+                """
+                SELECT id, name, brand, variant, unit, count_unit, category, aliases,
+                       price_paise, mrp_paise, gst_pct, schedule_type, orderable_by_ai,
+                       allow_substitution, units_per_box, batch_no, expiry_ym, stock, is_active
+                FROM products
+                WHERE is_active = TRUE
+                ORDER BY category, name, id
+                """
             )
         ).fetchall()
     return {"products": rows}
@@ -224,6 +240,50 @@ async def start_call(body: CreateCallRequest, request: Request) -> dict[str, Any
             "greeting_audio_base64": tts.audio_base64,
             "greeting_tts_provider": tts.provider,
         }
+
+
+@router.post("/calls/{call_id}/draft-item", dependencies=[Depends(_rate_check)])
+async def set_call_draft_item(
+    call_id: uuid.UUID,
+    body: DraftItemSetRequest,
+    request: Request,
+) -> Any:
+    """Manual co-pilot cart mutation (UI +/- and + Add buttons) sharing all RLS and compliance invariants."""
+    pool = request.app.state.db_pool
+    async with _get_call_lock(request.app, str(call_id)):
+        async with pool.connection() as conn:
+            session = await (
+                await conn.execute(
+                    "SELECT id, retailer_id, status FROM call_sessions WHERE id = %s",
+                    (call_id,),
+                )
+            ).fetchone()
+            if not session:
+                raise HTTPException(status_code=404, detail="Call session not found")
+            if session["status"] in ("completed", "cancelled"):
+                return JSONResponse(
+                    status_code=409,
+                    content={"ok": False, "error": "CALL_ALREADY_ENDED", "message": "This call has already ended."},
+                )
+
+        ctx = ToolContext(
+            pool=pool,
+            call_id=call_id,
+            retailer_id=session["retailer_id"],
+            trace_id=current_trace_id_hex(),
+        )
+        result = await update_draft_item(
+            ctx,
+            product_id=body.product_id,
+            quantity=body.quantity,
+            confirm_clear_all=body.confirm_clear_all,
+        )
+        if not result.get("ok"):
+            return JSONResponse(status_code=409, content=result)
+
+        bundle = await load_call_bundle(pool, call_id)
+        await request.app.state.ws_manager.broadcast(str(call_id), {"type": "session_update", "data": bundle})
+        return {"ok": True, **result, "bundle": bundle}
 
 
 @router.get("/calls/{call_id}", dependencies=[Depends(_rate_check)])

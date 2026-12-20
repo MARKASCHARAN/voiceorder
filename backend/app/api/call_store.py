@@ -75,6 +75,7 @@ DEFAULT_AGENT_SETTINGS = {
     "cartesia_voices": {},
     "custom_greetings": {},
     "tts_pace": 1.0,
+    "after_hours_mode": False,
     "voice_notes": "",
     "custom_greeting": "",
 }
@@ -148,7 +149,7 @@ async def get_agent_settings(pool: Any) -> dict[str, Any]:
                     """
                     SELECT default_language, language_mode, enabled_languages,
                            tts_provider, tts_speaker, language_voices, cartesia_voices,
-                           custom_greetings, tts_pace, voice_notes, custom_greeting
+                           custom_greetings, tts_pace, after_hours_mode, voice_notes, custom_greeting
                     FROM agent_settings WHERE id = 1
                     """
                 )
@@ -182,6 +183,7 @@ async def get_agent_settings(pool: Any) -> dict[str, Any]:
                 "cartesia_voices": _normalize_cartesia_voices(row.get("cartesia_voices")),
                 "custom_greetings": _normalize_custom_greetings(row.get("custom_greetings")),
                 "tts_pace": float(row["tts_pace"] or 1.0),
+                "after_hours_mode": bool(row.get("after_hours_mode", False)),
                 "voice_notes": row["voice_notes"] or "",
                 "custom_greeting": row["custom_greeting"] or "",
             }
@@ -207,6 +209,7 @@ async def update_agent_settings(
     cartesia_voices: dict[str, str] | None = None,
     custom_greetings: dict[str, str] | None = None,
     tts_pace: float | None = None,
+    after_hours_mode: bool | None = None,
     voice_notes: str | None = None,
     custom_greeting: str | None = None,
 ) -> dict[str, Any]:
@@ -271,6 +274,7 @@ async def update_agent_settings(
         "cartesia_voices": _normalize_cartesia_voices(merged_cartesia),
         "custom_greetings": _normalize_custom_greetings(merged_greetings),
         "tts_pace": max(0.5, min(2.0, float(tts_pace if tts_pace is not None else current["tts_pace"]))),
+        "after_hours_mode": bool(after_hours_mode if after_hours_mode is not None else current.get("after_hours_mode", False)),
         "voice_notes": voice_notes if voice_notes is not None else current["voice_notes"],
         "custom_greeting": custom_greeting if custom_greeting is not None else current["custom_greeting"],
     }
@@ -280,12 +284,12 @@ async def update_agent_settings(
             INSERT INTO agent_settings (
                 id, default_language, language_mode, enabled_languages,
                 tts_provider, tts_speaker, language_voices, cartesia_voices,
-                custom_greetings, tts_pace, voice_notes, custom_greeting, updated_at
+                custom_greetings, tts_pace, after_hours_mode, voice_notes, custom_greeting, updated_at
             )
             VALUES (
                 1, %(default_language)s, %(language_mode)s, %(enabled_languages)s,
                 %(tts_provider)s, %(tts_speaker)s, %(language_voices)s, %(cartesia_voices)s,
-                %(custom_greetings)s, %(tts_pace)s, %(voice_notes)s, %(custom_greeting)s, NOW()
+                %(custom_greetings)s, %(tts_pace)s, %(after_hours_mode)s, %(voice_notes)s, %(custom_greeting)s, NOW()
             )
             ON CONFLICT (id) DO UPDATE SET
                 default_language = EXCLUDED.default_language,
@@ -297,6 +301,7 @@ async def update_agent_settings(
                 cartesia_voices = EXCLUDED.cartesia_voices,
                 custom_greetings = EXCLUDED.custom_greetings,
                 tts_pace = EXCLUDED.tts_pace,
+                after_hours_mode = EXCLUDED.after_hours_mode,
                 voice_notes = EXCLUDED.voice_notes,
                 custom_greeting = EXCLUDED.custom_greeting,
                 updated_at = NOW()
@@ -410,29 +415,29 @@ def greeting_for_retailer(
 
     shop = (retailer or {}).get("shop_name", "").strip()
     contact = (retailer or {}).get("contact_name", "").strip()
+    display_target = contact or shop
     is_outbound = direction == "outbound"
 
     if lang == "te-IN":
-        if not shop:
-            return "నమస్కారం, VoiceOrder AI ఆర్డర్ డెస్క్ నుండి మాట్లాడుతున్నాను, కాల్ రికార్డ్ అవుతోంది. మీ షాప్ పేరు చెబుతారా?", "te-IN"
+        if not display_target:
+            return "నమస్కారం, VoiceOrder Pharma desk నుండి మాట్లాడుతున్నాను, కాల్ రికార్డ్ అవుతోంది. మీ medical shop పేరు చెబుతారా?", "te-IN"
         if is_outbound:
-            return "నమస్కారం! హోల్‌సేల్ డెస్క్ నుండి AI అసిస్టెంట్ మాట్లాడుతున్నాను, కాల్ రికార్డ్ అవుతోంది. ఇప్పుడు ఆర్డర్ చెబుతారా?", "te-IN"
-        return f"నమస్కారం, {shop}! ఇది VoiceOrder AI కాల్, రికార్డ్ అవుతోంది. చెప్పండి, ఈరోజు ఏమి పంపాలి?", "te-IN"
+            return f"నమస్కారం! Pharma supply desk నుండి AI అసిస్టెంట్ మాట్లాడుతున్నాను, కాల్ రికార్డ్ అవుతోంది. {shop or display_target} కోసం ఈరోజు restock ఆర్డర్ చెబుతారా?", "te-IN"
+        return f"నమస్కారం {display_target}, VoiceOrder Pharma desk — ఈ AI కాల్ రికార్డ్ అవుతోంది. ఈరోజు ఏ stock పంపాలి?", "te-IN"
 
     if lang == "hi-IN":
-        if not shop:
-            return "नमस्ते, VoiceOrder AI ऑर्डर डेस्क से बात हो रही है, कॉल रिकॉर्ड हो रही है। आपकी दुकान का नाम बता देंगे?", "hi-IN"
+        if not display_target:
+            return "नमस्ते, VoiceOrder Pharma desk से बात हो रही है, कॉल रिकॉर्ड हो रही है। आपकी medical shop का नाम बता देंगे?", "hi-IN"
         if is_outbound:
-            greet_name = f" {contact}" if contact else ""
-            return f"नमस्ते{greet_name}! होलसेल डेस्क से AI असिस्टेंट बोल रहा हूँ, कॉल रिकॉर्ड हो रही है। अभी ऑर्डर लिखवाएँगे?", "hi-IN"
-        return f"नमस्ते, {shop} — यह VoiceOrder की रिकॉर्डेड AI कॉल है। बताइए, आज क्या भेजना है?", "hi-IN"
+            return f"नमस्ते! Pharma supply desk से AI असिस्टेंट बोल रहा हूँ, कॉल रिकॉर्ड हो रही है। {shop or display_target} का आज का restock ऑर्डर नोट करवाएँगे?", "hi-IN"
+        return f"नमस्ते {display_target}, VoiceOrder Pharma desk — यह AI कॉल रिकॉर्ड हो रही है। आज क्या stock भेजना है?", "hi-IN"
 
     # Indian English (en-IN)
-    if not shop:
-        return "Hi, this is VoiceOrder's AI order desk — this call is recorded. Which shop am I speaking with?", "en-IN"
+    if not display_target:
+        return "Hi, VoiceOrder Pharma desk here — this call is recorded. Which pharmacy am I speaking with?", "en-IN"
     if is_outbound:
-        return f"Hi, wholesale desk for {shop} — AI assistant here, call is recorded. Ready to order?", "en-IN"
-    return f"Hi {shop}, VoiceOrder AI here — this call is recorded. What do you need today?", "en-IN"
+        return f"Hi, calling from the pharma supply desk for {shop or display_target} — AI assistant, call is recorded. Ready with today's restock list?", "en-IN"
+    return f"Hi {display_target}, VoiceOrder Pharma desk here — this call is recorded. What stock do you need today?", "en-IN"
 
 
 def format_live_state_context_line(
@@ -495,9 +500,18 @@ def build_agent_call_context(
     """Build per-turn trusted runtime Call Context scoped to Telugu, Hindi/Hinglish, and English."""
     parts: list[str] = []
     if session.get("shop_name"):
-        parts.append(f"Identified retailer: {session['shop_name']} (phone {session.get('caller_phone')}).")
+        lic_no = session.get("drug_license_no") or "UNREGISTERED"
+        lic_status = session.get("drug_license_status") or "PENDING"
+        contact = session.get("contact_name") or ""
+        contact_note = f" (contact: {contact})" if contact else ""
+        parts.append(
+            f"Identified chemist: {session['shop_name']}{contact_note}, phone {session.get('caller_phone')}, "
+            f"Form 20B/21B DL={lic_no}, license_status={lic_status}."
+        )
     else:
-        parts.append("Caller is currently unidentified; ask for shop name or phone if helpful.")
+        parts.append("Caller is currently unidentified; ask for pharmacy name or registered phone if needed (syrups require verified Form 20B/21B).")
+
+    parts.append(f"After-Hours Mode: {'True (pharmacist desk offline; OTC/Schedule K ordering active, Schedule H/H1 queued for morning review)' if agent_cfg.get('after_hours_mode') else 'False'}.")
 
     default_lang = agent_cfg.get("default_language", "auto")
     lang_mode = agent_cfg.get("language_mode", "auto_mirror")
@@ -575,7 +589,8 @@ async def load_call_bundle(pool: Any, call_id: uuid.UUID) -> dict[str, Any]:
         session = await (
             await conn.execute(
                 """
-                SELECT cs.*, r.shop_name, r.phone AS retailer_phone, r.preferred_lang, r.typical_items_note
+                SELECT cs.*, r.shop_name, r.contact_name, r.phone AS retailer_phone,
+                       r.preferred_lang, r.drug_license_no, r.drug_license_status, r.typical_items_note
                 FROM call_sessions cs
                 LEFT JOIN retailers r ON r.id = cs.retailer_id
                 WHERE cs.id = %s
@@ -600,7 +615,7 @@ async def load_call_bundle(pool: Any, call_id: uuid.UUID) -> dict[str, Any]:
                 (call_id,),
             )
         ).fetchone()
-        draft = await _fetch_order_snapshot(conn, order["id"]) if order else None
+        draft = await _fetch_order_snapshot(conn, order["id"], call_id=call_id) if order else None
 
         events = await (
             await conn.execute(
@@ -615,6 +630,9 @@ async def load_call_bundle(pool: Any, call_id: uuid.UUID) -> dict[str, Any]:
             "id": str(session["id"]),
             "retailer_id": session["retailer_id"],
             "shop_name": session["shop_name"],
+            "contact_name": session.get("contact_name") or "",
+            "drug_license_no": session.get("drug_license_no") or "",
+            "drug_license_status": session.get("drug_license_status") or "",
             "caller_phone": session["caller_phone"] or session["retailer_phone"],
             "last_confirmed_order": last_confirmed_summary,
             "direction": session.get("direction") or "web",

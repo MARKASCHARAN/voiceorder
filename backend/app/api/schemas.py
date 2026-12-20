@@ -37,6 +37,12 @@ class HandoffActionRequest(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class DraftItemSetRequest(BaseModel):
+    product_id: int = Field(gt=0)
+    quantity: int = Field(ge=0, le=500)
+    confirm_clear_all: bool = False
+
+
 class AgentSettingsUpdateRequest(BaseModel):
     default_language: str | None = Field(default=None, max_length=20)
     language_mode: str | None = Field(default=None, max_length=20)
@@ -47,6 +53,7 @@ class AgentSettingsUpdateRequest(BaseModel):
     cartesia_voices: dict[str, str] | None = None
     custom_greetings: dict[str, str] | None = None
     tts_pace: float | None = Field(default=None, ge=0.5, le=2.0)
+    after_hours_mode: bool | None = None
     voice_notes: str | None = Field(default=None, max_length=1500)
     custom_greeting: str | None = Field(default=None, max_length=500)
 

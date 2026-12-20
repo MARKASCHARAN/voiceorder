@@ -41,8 +41,10 @@ async def dashboard_overview(request: Request) -> dict[str, Any]:
                 SELECT
                     (SELECT COUNT(*) FROM call_sessions WHERE (started_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS todays_calls,
                     (SELECT COUNT(*) FROM orders WHERE status = 'confirmed' AND (confirmed_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS confirmed_orders,
+                    COALESCE((SELECT SUM(total_paise) FROM orders WHERE status = 'confirmed' AND (confirmed_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date), 0) AS today_order_value_paise,
                     (SELECT COUNT(*) FROM call_sessions WHERE status IN ('handoff_requested', 'human_connected', 'no_answer', 'unanswered')) AS needs_attention,
                     (SELECT COUNT(*) FROM callback_requests WHERE status = 'pending') AS pending_callbacks,
+                    (SELECT COUNT(*) FROM call_events WHERE event_type = 'missed_demand' AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS missed_demand_today,
                     (SELECT COUNT(*) FROM call_events WHERE event_type IN ('llm_fallback', 'llm_provider_error') AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS fallback_events
                 """
             )
@@ -52,12 +54,21 @@ async def dashboard_overview(request: Request) -> dict[str, Any]:
             await conn.execute(
                 """
                 SELECT o.id, o.call_id, o.status, o.delivery_note, o.total_paise, o.idempotency_key, o.confirmed_at,
-                       r.shop_name, r.phone AS retailer_phone
+                       r.shop_name, r.contact_name, r.phone AS retailer_phone,
+                       r.drug_license_no, r.drug_license_status,
+                       (
+                           o.idempotency_key IN ('seed-historical-1', 'call-5-confirm-1', 'call-12345-confirm-1')
+                           OR EXISTS (
+                               SELECT 1 FROM order_items oi
+                               JOIN products p ON p.id = oi.product_id
+                               WHERE oi.order_id = o.id AND p.is_active = FALSE
+                           )
+                       ) AS is_legacy
                 FROM orders o
                 LEFT JOIN retailers r ON r.id = o.retailer_id
                 WHERE o.status = 'confirmed'
                 ORDER BY o.confirmed_at DESC NULLS LAST, o.id DESC
-                LIMIT 25
+                LIMIT 30
                 """
             )
         ).fetchall()
@@ -67,7 +78,14 @@ async def dashboard_overview(request: Request) -> dict[str, Any]:
         if order_ids:
             item_rows = await (
                 await conn.execute(
-                    "SELECT order_id, product_id, product_label, quantity, unit_price_paise FROM order_items WHERE order_id = ANY(%s) ORDER BY id",
+                    """
+                    SELECT oi.order_id, oi.product_id, oi.product_label, oi.quantity, oi.unit_price_paise,
+                           p.count_unit, p.schedule_type, p.batch_no, p.expiry_ym
+                    FROM order_items oi
+                    LEFT JOIN products p ON p.id = oi.product_id
+                    WHERE oi.order_id = ANY(%s)
+                    ORDER BY oi.id
+                    """,
                     (order_ids,),
                 )
             ).fetchall()
@@ -77,6 +95,10 @@ async def dashboard_overview(request: Request) -> dict[str, Any]:
                         "product_id": it["product_id"],
                         "product_label": it["product_label"],
                         "quantity": it["quantity"],
+                        "count_unit": it.get("count_unit") or "pack",
+                        "schedule_type": it.get("schedule_type") or "OTC",
+                        "batch_no": it.get("batch_no"),
+                        "expiry_ym": it.get("expiry_ym"),
                         "unit_price_paise": it["unit_price_paise"],
                         "unit_price_inr": format_paise_inr(it["unit_price_paise"]),
                         "line_total_inr": format_paise_inr(it["quantity"] * it["unit_price_paise"]),
@@ -88,7 +110,7 @@ async def dashboard_overview(request: Request) -> dict[str, Any]:
                 """
                 SELECT cs.id, cs.status, cs.direction, cs.exotel_call_sid, cs.handoff_reason, cs.handoff_summary_json,
                        cs.language, cs.active_llm_provider, cs.sim_flags_json, cs.started_at,
-                       r.shop_name, r.phone AS retailer_phone
+                       r.shop_name, r.contact_name, r.phone AS retailer_phone, r.drug_license_no, r.drug_license_status
                 FROM call_sessions cs
                 LEFT JOIN retailers r ON r.id = cs.retailer_id
                 WHERE cs.status IN ('handoff_requested', 'human_connected', 'no_answer', 'unanswered')
@@ -174,20 +196,45 @@ async def dashboard_overview(request: Request) -> dict[str, Any]:
             )
         ).fetchall()
 
+        missed_demand_rows = await (
+            await conn.execute(
+                """
+                SELECT
+                    COALESCE(NULLIF(TRIM(ce.payload_json->>'query'), ''), 'unknown') AS query_text,
+                    COUNT(*) AS ask_count,
+                    MAX(ce.created_at) AS last_asked_at,
+                    COALESCE(MAX(r.shop_name), 'Walk-in Chemist') AS shop_name
+                FROM call_events ce
+                LEFT JOIN call_sessions cs ON cs.id = ce.call_id
+                LEFT JOIN retailers r ON r.id = cs.retailer_id
+                WHERE ce.event_type = 'missed_demand'
+                GROUP BY COALESCE(NULLIF(TRIM(ce.payload_json->>'query'), ''), 'unknown')
+                ORDER BY MAX(ce.id) DESC
+                LIMIT 12
+                """
+            )
+        ).fetchall()
+
+    kpis_dict = dict(kpi_row)
+    kpis_dict["today_order_value_inr"] = format_paise_inr(int(kpis_dict.get("today_order_value_paise") or 0))
     return {
-        "kpis": dict(kpi_row),
+        "kpis": kpis_dict,
         "confirmed_orders": [
             {
                 "id": o["id"],
                 "call_id": str(o["call_id"]),
-                "shop_name": o["shop_name"] or "Walk-in / Unknown",
+                "shop_name": o["shop_name"] or "Walk-in Chemist",
+                "contact_name": o.get("contact_name") or "",
                 "retailer_phone": o["retailer_phone"] or "",
+                "drug_license_no": o.get("drug_license_no") or "",
+                "drug_license_status": o.get("drug_license_status") or "",
                 "status": o["status"],
                 "delivery_note": o["delivery_note"],
                 "total_paise": o["total_paise"],
                 "total_inr": format_paise_inr(o["total_paise"]),
                 "idempotency_key": o["idempotency_key"],
                 "confirmed_at": o["confirmed_at"].isoformat() if o["confirmed_at"] else None,
+                "is_legacy": bool(o.get("is_legacy")),
                 "items": items_by_order.get(o["id"], []),
             }
             for o in orders_rows
@@ -198,8 +245,11 @@ async def dashboard_overview(request: Request) -> dict[str, Any]:
                 "status": h["status"],
                 "direction": h.get("direction") or "web",
                 "exotel_call_sid": h.get("exotel_call_sid"),
-                "shop_name": h["shop_name"] or "Unknown caller",
+                "shop_name": h["shop_name"] or "Walk-in Chemist",
+                "contact_name": h.get("contact_name") or "",
                 "retailer_phone": h["retailer_phone"] or "",
+                "drug_license_no": h.get("drug_license_no") or "",
+                "drug_license_status": h.get("drug_license_status") or "",
                 "language": h["language"],
                 "handoff_reason": h["handoff_reason"],
                 "handoff_summary": h["handoff_summary_json"] or {},
@@ -272,6 +322,15 @@ async def dashboard_overview(request: Request) -> dict[str, Any]:
                 "created_at": ev["created_at"].isoformat(),
             }
             for ev in error_rows
+        ],
+        "missed_demand": [
+            {
+                "query_text": md["query_text"],
+                "ask_count": int(md["ask_count"] or 1),
+                "last_asked_at": md["last_asked_at"].isoformat() if md["last_asked_at"] else None,
+                "shop_name": md["shop_name"],
+            }
+            for md in missed_demand_rows
         ],
     }
 
@@ -437,9 +496,9 @@ async def reset_provider_cooldowns(request: Request) -> dict[str, Any]:
 
 
 _SAMPLE_PHRASES = {
-    "te-IN": "నమస్కారం! VoiceOrder హోల్‌సేల్ డెస్క్‌కు స్వాగతం. చెప్పండి, ఈరోజు ఏమి పంపాలి?",
-    "hi-IN": "नमस्ते! VoiceOrder होलसेल डेस्क में आपका स्वागत है। बताइए, आज क्या भेजना है?",
-    "en-IN": "Hi there! VoiceOrder wholesale desk here. What can we pack for your store today?",
+    "te-IN": "నమస్కారం! VoiceOrder Pharma desk నుండి మాట్లాడుతున్నాను. ఈరోజు మీ medical shop కి ఏ stock పంపాలి?",
+    "hi-IN": "नमस्ते! VoiceOrder Pharma desk से बात हो रही है। बताइए, आज क्या OTC stock भेजना है?",
+    "en-IN": "Hi there! VoiceOrder Pharma desk here. What OTC stock do you need for your pharmacy today?",
 }
 
 
@@ -469,6 +528,7 @@ async def save_agent_settings(body: AgentSettingsUpdateRequest, request: Request
         enabled_languages=body.enabled_languages,
         tts_speaker=body.tts_speaker,
         tts_pace=body.tts_pace,
+        after_hours_mode=body.after_hours_mode,
         voice_notes=body.voice_notes,
         custom_greeting=body.custom_greeting,
         language_voices=body.language_voices,
