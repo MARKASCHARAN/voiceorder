@@ -10,11 +10,25 @@ SCHEMA_STATEMENTS: list[str] = [
         contact_name TEXT NOT NULL DEFAULT '',
         phone TEXT NOT NULL UNIQUE,
         preferred_lang TEXT NOT NULL DEFAULT 'hi-IN',
+        drug_license_no TEXT NOT NULL DEFAULT '',
+        drug_license_status TEXT NOT NULL DEFAULT 'VERIFIED'
+            CHECK (drug_license_status IN ('VERIFIED', 'PENDING', 'EXPIRED')),
         typical_items_note TEXT NOT NULL DEFAULT '',
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
     """,
     "ALTER TABLE retailers ADD COLUMN IF NOT EXISTS contact_name TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE retailers ADD COLUMN IF NOT EXISTS drug_license_no TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE retailers ADD COLUMN IF NOT EXISTS drug_license_status TEXT NOT NULL DEFAULT 'VERIFIED'",
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'retailers_drug_license_status_check') THEN
+            ALTER TABLE retailers ADD CONSTRAINT retailers_drug_license_status_check
+            CHECK (drug_license_status IN ('VERIFIED', 'PENDING', 'EXPIRED'));
+        END IF;
+    END $$
+    """,
     """
     CREATE TABLE IF NOT EXISTS products (
         id SERIAL PRIMARY KEY,
@@ -22,13 +36,41 @@ SCHEMA_STATEMENTS: list[str] = [
         brand TEXT NOT NULL,
         variant TEXT NOT NULL,
         unit TEXT NOT NULL,
+        count_unit TEXT NOT NULL DEFAULT 'pack',
         category TEXT NOT NULL,
         aliases TEXT[] NOT NULL DEFAULT '{}',
         price_paise BIGINT NOT NULL CHECK (price_paise >= 0),
+        mrp_paise BIGINT CHECK (mrp_paise >= 0),
+        gst_pct NUMERIC(4,2) NOT NULL DEFAULT 5.00,
+        schedule_type TEXT NOT NULL DEFAULT 'OTC'
+            CHECK (schedule_type IN ('OTC', 'SCHEDULE_K', 'WELLNESS', 'DEVICE', 'LICENCED_SYRUP', 'SCHEDULE_H', 'SCHEDULE_H1')),
+        orderable_by_ai BOOLEAN NOT NULL DEFAULT TRUE,
+        allow_substitution BOOLEAN NOT NULL DEFAULT TRUE,
+        units_per_box INTEGER NOT NULL DEFAULT 1,
+        batch_no TEXT,
+        expiry_ym TEXT,
         stock INTEGER NOT NULL CHECK (stock >= 0),
         is_active BOOLEAN NOT NULL DEFAULT TRUE,
         UNIQUE (name, variant, unit)
     )
+    """,
+    "ALTER TABLE products ADD COLUMN IF NOT EXISTS count_unit TEXT NOT NULL DEFAULT 'pack'",
+    "ALTER TABLE products ADD COLUMN IF NOT EXISTS mrp_paise BIGINT CHECK (mrp_paise >= 0)",
+    "ALTER TABLE products ADD COLUMN IF NOT EXISTS gst_pct NUMERIC(4,2) NOT NULL DEFAULT 5.00",
+    "ALTER TABLE products ADD COLUMN IF NOT EXISTS schedule_type TEXT NOT NULL DEFAULT 'OTC'",
+    "ALTER TABLE products ADD COLUMN IF NOT EXISTS orderable_by_ai BOOLEAN NOT NULL DEFAULT TRUE",
+    "ALTER TABLE products ADD COLUMN IF NOT EXISTS allow_substitution BOOLEAN NOT NULL DEFAULT TRUE",
+    "ALTER TABLE products ADD COLUMN IF NOT EXISTS units_per_box INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE products ADD COLUMN IF NOT EXISTS batch_no TEXT",
+    "ALTER TABLE products ADD COLUMN IF NOT EXISTS expiry_ym TEXT",
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'products_schedule_type_check') THEN
+            ALTER TABLE products ADD CONSTRAINT products_schedule_type_check
+            CHECK (schedule_type IN ('OTC', 'SCHEDULE_K', 'WELLNESS', 'DEVICE', 'LICENCED_SYRUP', 'SCHEDULE_H', 'SCHEDULE_H1'));
+        END IF;
+    END $$
     """,
     """
     CREATE TABLE IF NOT EXISTS call_sessions (
@@ -163,10 +205,15 @@ SCHEMA_STATEMENTS: list[str] = [
         cartesia_voices JSONB NOT NULL DEFAULT '{}'::jsonb,
         custom_greetings JSONB NOT NULL DEFAULT '{}'::jsonb,
         tts_pace REAL NOT NULL DEFAULT 1.0 CHECK (tts_pace >= 0.5 AND tts_pace <= 2.0),
+        after_hours_mode BOOLEAN NOT NULL DEFAULT FALSE,
         voice_notes TEXT NOT NULL DEFAULT '',
         custom_greeting TEXT NOT NULL DEFAULT '',
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
+    """,
+    """
+    ALTER TABLE agent_settings
+        ADD COLUMN IF NOT EXISTS after_hours_mode BOOLEAN NOT NULL DEFAULT FALSE
     """,
     """
     ALTER TABLE agent_settings
