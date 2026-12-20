@@ -133,7 +133,7 @@ export interface TelephonyStatus {
   status_callback_url: string;
 }
 
-export type TtsProviderMode = "auto" | "cartesia" | "sarvam";
+export type TtsProviderMode = "cartesia";
 
 export interface CartesiaVoiceOption {
   id: string;
@@ -157,7 +157,7 @@ export interface AgentSettings {
   language_mode: "auto_mirror" | "fixed";
   enabled_languages: string[];
   tts_provider?: TtsProviderMode;
-  tts_speaker: string;
+  tts_speaker?: string;
   tts_pace: number;
   voice_notes: string;
   custom_greeting: string;

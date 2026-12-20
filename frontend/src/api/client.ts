@@ -184,10 +184,10 @@ export async function syncCartesiaVoices(refresh = true): Promise<CartesiaCatalo
 
 export async function previewAgentVoice(payload: {
   language_code: string;
-  tts_speaker: string;
   tts_pace: number;
   tts_provider?: string;
   cartesia_voice_id?: string;
+  tts_speaker?: string;
   text?: string;
 }): Promise<{
   ok: boolean;
