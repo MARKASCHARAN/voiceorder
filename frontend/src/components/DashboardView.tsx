@@ -27,6 +27,13 @@ import {
 } from "lucide-react";
 import { maskPhoneNumber } from "../utils/receipt";
 import {
+  formatCallbackStatus,
+  formatEventType,
+  formatHandoffReason,
+  formatProviderState,
+  formatSessionStatus,
+} from "../utils/formatters";
+import {
   acceptHandoff,
   archiveOpenDrafts,
   fetchCall,
@@ -481,10 +488,10 @@ export function DashboardView({
                     : h.retailer_phone;
                   const headline =
                     escalations.length > 0
-                      ? `${String(escalations[0].reason || h.handoff_reason || "Escalated")}: ${String(
+                      ? `${formatHandoffReason(String(escalations[0].reason || h.handoff_reason || ""))}: ${String(
                           escalations[0].summary || ""
                         )}`
-                      : `${h.handoff_reason || String(summary.reason || "Unspecified")}${
+                      : `${formatHandoffReason(h.handoff_reason || String(summary.reason || ""))}${
                           summary.summary ? ` — ${String(summary.summary)}` : ""
                         }`;
 
@@ -519,7 +526,7 @@ export function DashboardView({
                               h.status
                             )}`}
                           >
-                            {h.status === "human_connected" ? "PHARMACIST CONNECTED" : h.status}
+                            {formatSessionStatus(h.status)}
                           </span>
                           <button
                             type="button"
@@ -558,7 +565,7 @@ export function DashboardView({
                             {escalations.slice(1).map((esc, idx) => (
                               <div key={idx}>
                                 <span className="font-semibold text-[#C2410C]">
-                                  {String(esc.reason || "Follow-up")}:
+                                  {formatHandoffReason(String(esc.reason || "Follow-up"))}:
                                 </span>{" "}
                                 <span className="text-[#57534E]">
                                   {String(esc.summary || "")}
@@ -684,7 +691,7 @@ export function DashboardView({
                               cb.status
                             )}`}
                           >
-                            {cb.status}
+                            {formatCallbackStatus(cb.status)}
                           </span>
                         </div>
                         <div className="mt-0.5 text-[#57534E] truncate">
@@ -913,7 +920,7 @@ export function DashboardView({
                               lc.status
                             )}`}
                           >
-                            {lc.status}
+                            {formatSessionStatus(lc.status)}
                           </span>
                         </td>
                         <td className="py-2.5 pr-3 tabular-nums text-[#57534E]">
@@ -1071,9 +1078,7 @@ export function DashboardView({
                           : "border-[#EAE5DD] bg-white text-[#57534E]"
                       }`}
                     >
-                      {ph.state === "cooldown"
-                        ? `cooldown (${ph.cooldown_remaining_s}s)`
-                        : ph.state}
+                      {formatProviderState(ph.state, ph.cooldown_remaining_s)}
                     </span>
                   </div>
                   <div className="mt-1 font-mono text-[11px] text-[#57534E]">{ph.model}</div>
@@ -1134,8 +1139,8 @@ export function DashboardView({
                             : "bg-emerald-600"
                         }`}
                       />
-                      <span className="font-mono font-semibold text-[#111111]">
-                        {ev.event_type}
+                      <span className="font-semibold text-[#111111]">
+                        {formatEventType(ev.event_type)}
                       </span>
                       {ev.shop_name && (
                         <span className="ml-2 text-[#57534E]">{ev.shop_name}</span>

@@ -26,6 +26,11 @@ import {
 } from "lucide-react";
 import { maskPhoneNumber } from "../utils/receipt";
 import {
+  formatDrugLicenseStatus,
+  formatHandoffReason,
+  formatSessionStatus,
+} from "../utils/formatters";
+import {
   createCall,
   endCall,
   fetchCall,
@@ -172,10 +177,12 @@ function statusPillClasses(draftStatus?: string, sessionStatus?: string): string
 export function CallerView({
   externalCallId,
   onActiveCallIdChange,
+  onActiveCallStatusChange,
   inspectorMode = false,
 }: {
   externalCallId?: string | null;
   onActiveCallIdChange?: (callId: string | null) => void;
+  onActiveCallStatusChange?: (status: string | null) => void;
   inspectorMode?: boolean;
 }) {
   const [retailers, setRetailers] = useState<Retailer[]>([]);
@@ -309,7 +316,12 @@ export function CallerView({
     session?.status === "handoff_requested" ||
     session?.status === "human_connected" ||
     draft?.status === "human_review";
+  const isOrderLocked = isReviewLocked || draft?.status === "confirmed";
   const isUnanswered = session?.status === "no_answer" || session?.status === "unanswered";
+
+  useEffect(() => {
+    onActiveCallStatusChange?.(session?.status ?? null);
+  }, [session?.status, onActiveCallStatusChange]);
 
   callIdRef.current = callId;
   isCallOpenRef.current = isCallOpen;
@@ -1420,7 +1432,7 @@ export function CallerView({
   }
 
   async function handleCoPilotQty(productId: number, nextQty: number) {
-    if (!callId || copilotBusyId !== null || isReviewLocked) return;
+    if (!callId || copilotBusyId !== null || isOrderLocked) return;
     setCartNotice(null);
     setCopilotBusyId(productId);
     try {
@@ -1743,7 +1755,7 @@ export function CallerView({
                       : "border-rose-200 bg-rose-50 text-rose-800"
                   }`}
                 >
-                  DL {licStatus === "VERIFIED" ? "Verified" : licStatus}
+                  {formatDrugLicenseStatus(licStatus)}
                   {licNo ? ` · ${licNo}` : ""}
                 </span>
               )}
@@ -1797,7 +1809,7 @@ export function CallerView({
             Waiting for Pharmacist Verification
           </div>
           <p className="mt-1 text-xs text-amber-800">
-            Reason: <span className="font-semibold text-[#111111]">{session.handoff_reason || "Escalated"}</span> — Structured compliance brief queued in Pharmacist & Ops
+            Reason: <span className="font-semibold text-[#111111]">{formatHandoffReason(session.handoff_reason)}</span> — Structured compliance brief queued in Pharmacist & Ops
             {telephony?.handoff_mode === "bridge" && telephony?.shopkeeper_configured
               ? ` (${telephony.shopkeeper_masked})`
               : ""}.
@@ -1862,7 +1874,7 @@ export function CallerView({
                       session.shop_name ||
                       (maskPhone ? maskPhoneNumber(session.caller_phone) : session.caller_phone) ||
                       "Chemist"
-                    } · Status: ${session.status}`
+                    } · Status: ${formatSessionStatus(session.status)}`
                   : "Select a chemist & dial or start a browser call"}
               </p>
             </div>
@@ -2054,7 +2066,11 @@ export function CallerView({
                   {session && (
                     <span className="inline-block text-[10px] font-medium text-[#57534E]">
                       Session #{session.id.slice(0, 8)} ·{" "}
-                      {isReviewLocked ? "Locked during pharmacist review" : "Isolated Call Cart"}
+                      {draft?.status === "confirmed"
+                        ? "Locked after confirmation"
+                        : isReviewLocked
+                        ? "Locked during pharmacist review"
+                        : "Isolated Call Cart"}
                     </span>
                   )}
                 </div>
@@ -2068,6 +2084,17 @@ export function CallerView({
                 {formatCartStatusLabel(draft?.status, session?.status)}
               </span>
             </div>
+
+            {isOrderLocked && (
+              <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900">
+                <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#EA580C]" />
+                <span>
+                  {draft?.status === "confirmed"
+                    ? "Order confirmed and locked. Edits are disabled — start a new call for another order."
+                    : "Order locked for Pharmacist Review. Manual edits and additions are disabled until resolved."}
+                </span>
+              </div>
+            )}
 
             {cartNotice && (
               <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900">
@@ -2112,31 +2139,35 @@ export function CallerView({
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        {canEdit && (
-                          <div className="inline-flex items-center rounded-lg border border-[#EAE5DD] bg-white">
-                            <button
-                              type="button"
-                              disabled={copilotBusyId === item.product_id}
-                              onClick={() => handleCoPilotQty(item.product_id, item.quantity - 1)}
-                              className="p-1 text-[#57534E] hover:text-[#111111] disabled:opacity-40"
-                              aria-label="Decrease quantity"
-                            >
-                              <Minus className="h-3 w-3" />
-                            </button>
-                            <span className="px-1.5 font-mono text-[11px] font-semibold tabular-nums">
-                              {item.quantity}
-                            </span>
-                            <button
-                              type="button"
-                              disabled={copilotBusyId === item.product_id}
-                              onClick={() => handleCoPilotQty(item.product_id, item.quantity + 1)}
-                              className="p-1 text-[#57534E] hover:text-[#111111] disabled:opacity-40"
-                              aria-label="Increase quantity"
-                            >
-                              <Plus className="h-3 w-3" />
-                            </button>
-                          </div>
-                        )}
+                        <div
+                          className={`inline-flex items-center rounded-lg border border-[#EAE5DD] bg-white ${
+                            !canEdit ? "opacity-50" : ""
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            disabled={!canEdit || copilotBusyId === item.product_id}
+                            onClick={() => handleCoPilotQty(item.product_id, item.quantity - 1)}
+                            className="p-1 text-[#57534E] hover:text-[#111111] disabled:cursor-not-allowed disabled:opacity-40"
+                            aria-label="Decrease quantity"
+                            title={!canEdit ? "Draft is locked" : "Decrease quantity"}
+                          >
+                            <Minus className="h-3 w-3" />
+                          </button>
+                          <span className="px-1.5 font-mono text-[11px] font-semibold tabular-nums">
+                            {item.quantity}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={!canEdit || copilotBusyId === item.product_id}
+                            onClick={() => handleCoPilotQty(item.product_id, item.quantity + 1)}
+                            className="p-1 text-[#57534E] hover:text-[#111111] disabled:cursor-not-allowed disabled:opacity-40"
+                            aria-label="Increase quantity"
+                            title={!canEdit ? "Draft is locked" : "Increase quantity"}
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        </div>
                         <div className="w-14 text-right font-bold tabular-nums text-[#111111]">
                           {item.line_total_inr}
                         </div>
@@ -2191,6 +2222,13 @@ export function CallerView({
 
             {showCatalogue && (
               <div className="space-y-2.5">
+                {isOrderLocked && (
+                  <p className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900">
+                    {draft?.status === "confirmed"
+                      ? "Catalogue adds disabled — order is confirmed."
+                      : "Catalogue adds disabled — order is locked in Pharmacist Review."}
+                  </p>
+                )}
                 <div className="relative">
                   <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[#57534E]" />
                   <input
@@ -2285,6 +2323,10 @@ export function CallerView({
                                 ? "Out of stock"
                                 : !isCallOpen
                                 ? "Start a call first"
+                                : draft?.status === "confirmed"
+                                ? "Order confirmed and locked"
+                                : isReviewLocked
+                                ? "Locked during pharmacist review"
                                 : "Add 1 to draft"
                             }
                             className="inline-flex items-center gap-0.5 rounded-lg border border-[#EAE5DD] bg-white px-2 py-1 text-[10px] font-semibold text-[#111111] transition hover:border-[#EA580C] hover:text-[#C2410C] disabled:cursor-not-allowed disabled:opacity-40"
