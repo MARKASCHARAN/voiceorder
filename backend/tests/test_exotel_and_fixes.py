@@ -1854,3 +1854,46 @@ async def test_voiceorder_pharma_compliance_guards_and_copilot_draft_api(db_pool
         ov = client.get("/api/dashboard/overview").json()
         assert "today_order_value_inr" in ov["kpis"]
         assert any(md["query_text"] == "Montelukast Levocetirizine" for md in ov["missed_demand"])
+
+    # (e) Session d388d151 fixes: ORS plural/native aliases, noisy syrup lookup, and non-robotic prompt rules
+    from app.agent.prompts import SYSTEM_PROMPT
+
+    for ors_q in ("electrolytes", "ఎలక్ట్రోలైట్స్", "इलेक्ट्रोलाइट्स"):
+        res_ors = await search_catalogue(ctx_sri, ors_q)
+        assert res_ors["ok"] is True and res_ors["count"] >= 2
+        assert any("Electral" in m["name"] for m in res_ors["matches"])
+
+    for syrup_q in ("Paracetamol ORS oral suspension 100ml", "పారాసిటమాల్ సిరప్", "पैरासिटामोल सिरप"):
+        res_syr = await search_catalogue(ctx_sri, syrup_q)
+        assert res_syr["ok"] is True and res_syr["count"] >= 1
+        assert res_syr["matches"][0]["name"] == "Paracetamol Oral Suspension 100ml"
+        assert res_syr["matches"][0]["schedule_type"] == "LICENCED_SYRUP"
+
+    assert "NEVER claim" in SYSTEM_PROMPT or "NEVER say `\"your cart already contains Amoxicillin\"`" in SYSTEM_PROMPT
+    for banned_word in ("నియమం", "ఔషధం", "ధృవీకరణ", "ఆమోదిస్తేనే", "के तहत", "शामिल है"):
+        assert banned_word in SYSTEM_PROMPT  # Explicit prohibition list in SYSTEM_PROMPT
+
+    # Verify Romanized Hinglish detection for phrases like "bhi daal do" without hijacking English "Do you..."
+    assert infer_text_language("5 strip Amoxicillin 500mg bhi daal do") == "hi-IN"
+    assert infer_text_language("Do you have Paracetamol syrup?") == "en-IN"
+    assert infer_text_language("Please add 5 strips of Dolo 650") == "en-IN"
+
+    # (f) 60s backend read caches & immediate invalidation on write/seed
+    from app.api.call_store import get_agent_settings, invalidate_agent_settings_cache, update_agent_settings
+    from app.db.seed import invalidate_stt_keyterms_cache
+
+    invalidate_agent_settings_cache()
+    invalidate_stt_keyterms_cache()
+    s1 = await get_agent_settings(db_pool)
+    s2 = await get_agent_settings(db_pool)
+    assert s1 == s2
+    await update_agent_settings(db_pool, voice_notes="Cached test note")
+    s3 = await get_agent_settings(db_pool)
+    assert s3["voice_notes"] == "Cached test note"
+
+    kt1 = await get_stt_keyterms(db_pool, limit=50)
+    kt2 = await get_stt_keyterms(db_pool, limit=50)
+    assert kt1 == kt2 and len(kt1) <= 50
+    invalidate_stt_keyterms_cache()
+    kt3 = await get_stt_keyterms(db_pool, limit=50)
+    assert kt3 == kt1
