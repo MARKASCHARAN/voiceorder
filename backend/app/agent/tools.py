@@ -631,12 +631,16 @@ async def search_catalogue(ctx: ToolContext, query: str) -> dict[str, Any]:
             score = 0
             if q == name_l or q_core == name_l or q in aliases_l or q_core in aliases_l:
                 score += 120
+            # Multi-word alias hit (e.g., "oral suspension", "paracetamol syrup") outranks single-token category synonyms
+            if any(len(a.split()) >= 2 and (a in q or a in q_core) for a in aliases_l):
+                score += 160
+            cat_syn_weight = 140 if len(match_tokens) <= 2 else 60
             if q_core == cat_l or cat_l in match_tokens or synonym_cat == cat_l or any(_CATEGORY_SYNONYMS.get(t) == cat_l for t in match_tokens):
-                score += 140
+                score += cat_syn_weight
             if q_core in f"{name_l} {unit_l}":
                 score += 80
             elif q_core in variant_l:
-                # Slight preference for variant text match without dropping sister SKUs like Amul Gold
+                # Slight preference for variant text match without dropping sister SKUs
                 score += 20
             if q in full_text or q_core in full_text:
                 score += 50
@@ -647,9 +651,9 @@ async def search_catalogue(ctx: ToolContext, query: str) -> dict[str, Any]:
 
             matched_tokens = sum(1 for tok in match_tokens if tok in full_text)
             if match_tokens and matched_tokens == len(match_tokens):
-                score += 60 + matched_tokens * 10
+                score += 80 + matched_tokens * 35
             elif matched_tokens > 0:
-                score += matched_tokens * 15
+                score += matched_tokens * 40
 
             if score > 0:
                 scored.append((score, row))
@@ -769,8 +773,8 @@ async def find_alternatives(
                     "schedule_type": prod.get("schedule_type") or "SCHEDULE_H",
                     "alternatives": [],
                     "message": (
-                        f"Under Rule 65(11-A), {prod['name']} ({prod.get('schedule_type')}) cannot be substituted — "
-                        "even for the same molecule. Escalate to the Pharmacist Review Queue via request_human_handoff."
+                        f"Substitution prohibited under Rule 65(11-A) for {prod['name']} ({prod.get('schedule_type')}) — "
+                        "even for the same molecule. Explain plainly on phone speech (without reciting rule numbers) that it cannot be substituted and escalate via request_human_handoff."
                     ),
                 }
             if prod and not resolved_category:
@@ -785,7 +789,7 @@ async def find_alternatives(
                 "error": "SUBSTITUTION_PROHIBITED_RULE_65_11A",
                 "schedule_type": "SCHEDULE_H",
                 "alternatives": [],
-                "message": "Scheduled Rx items cannot be auto-substituted (Rule 65(11-A)). Escalate to the Pharmacist Review Queue.",
+                "message": "Substitution prohibited under Rule 65(11-A) for scheduled Rx items. Explain plainly (without reciting rule numbers) and escalate via request_human_handoff.",
             }
 
         rows = await (
@@ -988,8 +992,8 @@ async def update_draft_item(
                 "schedule_type": schedule_type,
                 "allow_substitution": bool(product.get("allow_substitution", False)),
                 "message": (
-                    f"{product['name']} is {schedule_type} prescription-only — AI cannot add or substitute it (Rule 65(11-A)). "
-                    "Immediately call request_human_handoff to route to the Pharmacist Review Queue."
+                    f"{product['name']} is {schedule_type} prescription-only — it was NOT added to the cart/draft and cannot be substituted. "
+                    "Immediately call request_human_handoff and explain concisely in plain everyday speech (never recite rule numbers) why it cannot be added."
                 ),
             }
 
@@ -1015,8 +1019,8 @@ async def update_draft_item(
                     "drug_license_status": lic_status,
                     "drug_license_no": (lic_row or {}).get("drug_license_no") or "",
                     "message": (
-                        f"Under G.S.R. 477(E) (effective 15 June 2026), oral syrups require a VERIFIED Form 20B/21B drug license; "
-                        f"this chemist's license status is {lic_status}. Block add and offer Pharmacist verification via request_human_handoff."
+                        f"Oral syrups require an active VERIFIED Form 20B/21B drug license; this chemist's license status is {lic_status}. "
+                        "Explain simply in everyday speech (never quote notification numbers aloud) and offer Pharmacist verification via request_human_handoff."
                     ),
                 }
 

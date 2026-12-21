@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Any
 
@@ -142,7 +143,7 @@ SEED_PRODUCTS: list[dict[str, Any]] = [
         "unit": "21.8g sachet",
         "count_unit": "sachet",
         "category": "Hydration & ORS",
-        "aliases": ["electral", "electral 21.8g", "ors", "ओआरएस", "ఓఆర్ఎస్", "electrolyte", "rehydration"],
+        "aliases": ["electral", "electral 21.8g", "ors", "ओआरएस", "ఓఆర్ఎస్", "electrolyte", "electrolytes", "ఎలక్ట్రోలైట్స్", "इलेक्ट्रोलाइट्स", "rehydration"],
         "price_paise": 1900,
         "mrp_paise": 2320,
         "gst_pct": 5.00,
@@ -161,7 +162,7 @@ SEED_PRODUCTS: list[dict[str, Any]] = [
         "unit": "4.4g sachet",
         "count_unit": "sachet",
         "category": "Hydration & ORS",
-        "aliases": ["electral", "electral small", "electral mini", "ors mini", "छोटा ओआरएस", "electral 4.4g"],
+        "aliases": ["electral", "electral small", "electral mini", "ors mini", "छोटा ओआरएस", "electral 4.4g", "electrolyte", "electrolytes", "ఎలక్ట్రోలైట్స్", "इलेक्ट्रोलाइट्स"],
         "price_paise": 400,
         "mrp_paise": 468,
         "gst_pct": 5.00,
@@ -180,7 +181,7 @@ SEED_PRODUCTS: list[dict[str, Any]] = [
         "unit": "21.5g sachet",
         "count_unit": "sachet",
         "category": "Hydration & ORS",
-        "aliases": ["electrokind", "electrokind 21.5g", "mankind ors", "ors"],
+        "aliases": ["electrokind", "electrokind 21.5g", "mankind ors", "ors", "electrolyte", "electrolytes", "ఎలక్ట్రోలైట్స్", "इलेक्ट्रोलाइट्स"],
         "price_paise": 1800,
         "mrp_paise": 2200,
         "gst_pct": 5.00,
@@ -506,7 +507,17 @@ SEED_PRODUCTS: list[dict[str, Any]] = [
         "unit": "100ml bottle",
         "count_unit": "bottle",
         "category": "Syrups & Rx",
-        "aliases": ["paracetamol syrup", "paracetamol oral suspension", "oral suspension", "fever syrup", "syrup", "सिरप", "సిరప్"],
+        "aliases": [
+            "paracetamol syrup",
+            "paracetamol oral suspension",
+            "oral suspension",
+            "fever syrup",
+            "syrup",
+            "सिरप",
+            "సిరప్",
+            "పారాసిటమాల్ సిరప్",
+            "पैरासिटामोल सिरप",
+        ],
         "price_paise": 4500,
         "mrp_paise": 5600,
         "gst_pct": 5.00,
@@ -728,6 +739,16 @@ async def seed_database(pool: AsyncConnectionPool) -> None:
                                     int(prod["price_paise"]),
                                 ),
                             )
+    invalidate_stt_keyterms_cache()
+
+
+_KEYTERMS_CACHE_TTL_S = 60.0
+_keyterms_cache: dict[tuple[int, int], tuple[float, list[str]]] = {}
+
+
+def invalidate_stt_keyterms_cache() -> None:
+    """Clear the cached STT keyterm list when the product catalog changes."""
+    _keyterms_cache.clear()
 
 
 async def get_stt_keyterms(pool: AsyncConnectionPool | None = None, limit: int = 50) -> list[str]:
@@ -766,6 +787,12 @@ async def get_stt_keyterms(pool: AsyncConnectionPool | None = None, limit: int =
     if pool is None:
         return base_terms[:limit]
 
+    cache_key = (id(pool), limit)
+    now_mono = time.monotonic()
+    cached = _keyterms_cache.get(cache_key)
+    if cached and now_mono < cached[0]:
+        return list(cached[1])
+
     try:
         async with pool.connection() as conn:
             rows = await (
@@ -793,4 +820,6 @@ async def get_stt_keyterms(pool: AsyncConnectionPool | None = None, limit: int =
         _add(row["brand"])
     for extra in base_terms:
         _add(extra)
-    return terms[:limit]
+    out = terms[:limit]
+    _keyterms_cache[cache_key] = (now_mono + _KEYTERMS_CACHE_TTL_S, list(out))
+    return out

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -14,7 +16,7 @@ from app.agent.tools import _fetch_order_snapshot
 from app.db.pool import call_scoped_transaction, dashboard_scoped_transaction, format_paise_inr
 
 _HINGLISH_WORDS = re.compile(
-    r"\b(aur|chahiye|bhej|bhejo|kar\s?do|kitna|kitne|haan|nahi|bhaiya|bhai|namak|cheeni|doodh|sabun|tel|patta|chota|bada|baat|karni|karna|mujhe|mera|aap|kya|hai|batao|bata|dena)\b",
+    r"\b(aur|chahiye|chahie|bhej|bhejo|bhi|daal|dal|dedo|ruko|hata|hatao|nikal|rakh|rakho|chalega|theek|thik|bilkul|abhi|sirf|bas|samajh|bolo|bolna|sun|suno|dawai|goli|goliya|kitna|kitne|kitni|kaunsa|kaunsi|haan|nahi|bhaiya|bhai|namak|cheeni|doodh|sabun|tel|patta|chota|bada|baat|karni|karna|mujhe|mera|aap|kya|hai|hain|batao|bata|dena|(?:kar|daal|dal|de|bhej|hata|nikal|rakh)\s?do)\b",
     re.IGNORECASE,
 )
 _TELUGU_LATIN_WORDS = re.compile(
@@ -140,8 +142,23 @@ def resolve_voice_for_lang(agent_cfg: dict[str, Any], lang_code: str) -> str:
     return DEFAULT_LANGUAGE_VOICES[resolved]
 
 
+_AGENT_SETTINGS_CACHE_TTL_S = 60.0
+_agent_settings_cache: dict[int, tuple[float, dict[str, Any]]] = {}
+
+
+def invalidate_agent_settings_cache() -> None:
+    """Clear the in-memory agent_settings read cache immediately after mutations."""
+    _agent_settings_cache.clear()
+
+
 async def get_agent_settings(pool: Any) -> dict[str, Any]:
-    """Load persisted agent voice, language, per-language personas, and custom greetings."""
+    """Load persisted agent voice, language, personas, and greetings (with 60s in-memory TTL cache)."""
+    pool_key = id(pool)
+    cached = _agent_settings_cache.get(pool_key)
+    now_mono = time.monotonic()
+    if cached and now_mono < cached[0]:
+        return copy.deepcopy(cached[1])
+
     try:
         async with pool.connection() as conn:
             row = await (
@@ -173,7 +190,7 @@ async def get_agent_settings(pool: Any) -> dict[str, Any]:
             raw_mode = row["language_mode"] or "auto_mirror"
             if def_lang == "auto" and raw_mode == "fixed":
                 raw_mode = "auto_mirror"
-            return {
+            result = {
                 "default_language": def_lang,
                 "language_mode": raw_mode,
                 "enabled_languages": enabled,
@@ -187,6 +204,8 @@ async def get_agent_settings(pool: Any) -> dict[str, Any]:
                 "voice_notes": row["voice_notes"] or "",
                 "custom_greeting": row["custom_greeting"] or "",
             }
+            _agent_settings_cache[pool_key] = (now_mono + _AGENT_SETTINGS_CACHE_TTL_S, copy.deepcopy(result))
+            return result
     except Exception:
         pass
     return {
@@ -314,6 +333,8 @@ async def update_agent_settings(
                 "custom_greetings": Jsonb(merged["custom_greetings"]),
             },
         )
+    invalidate_agent_settings_cache()
+    _agent_settings_cache[id(pool)] = (time.monotonic() + _AGENT_SETTINGS_CACHE_TTL_S, copy.deepcopy(merged))
     return merged
 
 
