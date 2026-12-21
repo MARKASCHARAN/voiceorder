@@ -27,6 +27,17 @@ from app.telemetry_otel import init_telemetry
 logger = get_logger(__name__)
 
 
+def build_voice_http_client(settings) -> httpx.AsyncClient:
+    """Create a pooled keep-alive AsyncClient for STT, TTS, and Exotel HTTP calls."""
+    timeout = httpx.Timeout(settings.voice_http_timeout_seconds, connect=5.0)
+    limits = httpx.Limits(
+        max_connections=40,
+        max_keepalive_connections=20,
+        keepalive_expiry=60.0,
+    )
+    return httpx.AsyncClient(timeout=timeout, limits=limits)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
@@ -64,7 +75,7 @@ async def lifespan(app: FastAPI):
     app.state.graph_runner = graph_runner
     app.state.ws_manager = CallWebSocketManager()
     app.state.call_locks = {}
-    app.state.voice_http_client = httpx.AsyncClient(timeout=settings.voice_http_timeout_seconds)
+    app.state.voice_http_client = build_voice_http_client(settings)
     app.state.rate_limiter = InMemoryRateLimiter(
         max_per_ip_per_min=settings.rate_limit_per_ip_per_min,
         max_turns_per_session=settings.rate_limit_per_session_turns,
@@ -78,6 +89,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await llm_router.aclose()
         await app.state.voice_http_client.aclose()
         await pool.close()
         logger.info("voiceorder_stopped")

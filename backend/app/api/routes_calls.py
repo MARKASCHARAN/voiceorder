@@ -361,8 +361,9 @@ async def _execute_agent_and_tts_turn(
     )
     retailer_context = build_agent_call_context(session, agent_cfg, turn_lang)
 
-    async with pool.connection() as conn:
-        await conn.execute("UPDATE call_sessions SET language = %s WHERE id = %s", (turn_lang, call_id))
+    if session.get("language") != turn_lang:
+        async with pool.connection() as conn:
+            await conn.execute("UPDATE call_sessions SET language = %s WHERE id = %s", (turn_lang, call_id))
 
     sim_flags = session.get("sim_flags") or {}
     runner = request.app.state.graph_runner
@@ -405,56 +406,60 @@ async def _execute_agent_and_tts_turn(
     total_ms = int((time.perf_counter() - turn_t0) * 1000) + stt_ms
     trace_id = agent_res.get("trace_id") or current_trace_id_hex()
 
-    await append_transcript_entries(
-        pool,
-        call_id,
-        [
-            {"role": "user", "text": user_text, "language": turn_lang},
-            {
-                "role": "assistant",
-                "text": agent_res["reply_text"],
-                "provider": agent_res["active_provider"],
-                "model": agent_res["active_model"],
-                "language": tts.language_code,
-                "tool_traces": agent_res["tool_traces"],
-                "fallback_events": agent_res["fallback_events"],
-                "latencies": {
-                    "stt_ms": stt_ms,
-                    "agent_ms": agent_res["agent_ms"],
-                    "tts_ms": tts.tts_ms,
-                    "total_ms": total_ms,
-                },
-                "trace_id": trace_id,
-            },
-        ],
-    )
+    async def _insert_turn_completed_event() -> None:
+        async with pool.connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO call_events (call_id, trace_id, event_type, severity, payload_json)
+                VALUES (%s, %s, 'turn_completed', 'info', %s)
+                """,
+                (
+                    call_id,
+                    trace_id,
+                    Jsonb(
+                        {
+                            "user_text": user_text[:300],
+                            "reply_text": agent_res["reply_text"][:300],
+                            "provider": agent_res["active_provider"],
+                            "model": agent_res["active_model"],
+                            "stt_ms": stt_ms,
+                            "agent_ms": agent_res["agent_ms"],
+                            "tts_ms": tts.tts_ms,
+                            "total_ms": total_ms,
+                            "prompt_tokens": agent_res["prompt_tokens"],
+                            "completion_tokens": agent_res["completion_tokens"],
+                            "fallback_count": len(agent_res["fallback_events"]),
+                        }
+                    ),
+                ),
+            )
 
-    async with pool.connection() as conn:
-        await conn.execute(
-            """
-            INSERT INTO call_events (call_id, trace_id, event_type, severity, payload_json)
-            VALUES (%s, %s, 'turn_completed', 'info', %s)
-            """,
-            (
-                call_id,
-                trace_id,
-                Jsonb(
-                    {
-                        "user_text": user_text[:300],
-                        "reply_text": agent_res["reply_text"][:300],
-                        "provider": agent_res["active_provider"],
-                        "model": agent_res["active_model"],
+    await asyncio.gather(
+        append_transcript_entries(
+            pool,
+            call_id,
+            [
+                {"role": "user", "text": user_text, "language": turn_lang},
+                {
+                    "role": "assistant",
+                    "text": agent_res["reply_text"],
+                    "provider": agent_res["active_provider"],
+                    "model": agent_res["active_model"],
+                    "language": tts.language_code,
+                    "tool_traces": agent_res["tool_traces"],
+                    "fallback_events": agent_res["fallback_events"],
+                    "latencies": {
                         "stt_ms": stt_ms,
                         "agent_ms": agent_res["agent_ms"],
                         "tts_ms": tts.tts_ms,
                         "total_ms": total_ms,
-                        "prompt_tokens": agent_res["prompt_tokens"],
-                        "completion_tokens": agent_res["completion_tokens"],
-                        "fallback_count": len(agent_res["fallback_events"]),
-                    }
-                ),
-            ),
-        )
+                    },
+                    "trace_id": trace_id,
+                },
+            ],
+        ),
+        _insert_turn_completed_event(),
+    )
 
     bundle_after = await load_call_bundle(pool, call_id)
     after_session = bundle_after["session"]

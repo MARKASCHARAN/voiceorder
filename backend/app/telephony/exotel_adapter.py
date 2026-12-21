@@ -698,11 +698,14 @@ class _ExotelLiveRunner:
         )
         if not tts.ok or not tts.audio_base64:
             return []
-        wav_bytes = base64.b64decode(tts.audio_base64)
-        pcm_bytes, wav_rate = wav_bytes_to_pcm16(wav_bytes)
-        if wav_rate != self.sample_rate:
-            pcm_bytes = resample_pcm16(pcm_bytes, wav_rate, self.sample_rate)
-        chunks = chunk_pcm_for_exotel(pcm_bytes, sample_rate=self.sample_rate)
+        def _decode_and_chunk() -> list[bytes]:
+            wav_bytes = base64.b64decode(tts.audio_base64)
+            pcm_bytes, wav_rate = wav_bytes_to_pcm16(wav_bytes)
+            if wav_rate != self.sample_rate:
+                pcm_bytes = resample_pcm16(pcm_bytes, wav_rate, self.sample_rate)
+            return chunk_pcm_for_exotel(pcm_bytes, sample_rate=self.sample_rate)
+
+        chunks = await asyncio.to_thread(_decode_and_chunk)
         _BACKCHANNEL_CHUNKS_CACHE[cache_key] = chunks
         return chunks
 
@@ -773,12 +776,14 @@ class _ExotelLiveRunner:
             logger.warning("exotel_tts_unavailable", call_id=str(self.call_id), error=tts.error)
             return tts.tts_ms
 
-        wav_bytes = base64.b64decode(tts.audio_base64)
-        pcm_bytes, wav_rate = wav_bytes_to_pcm16(wav_bytes)
-        if wav_rate != self.sample_rate:
-            pcm_bytes = resample_pcm16(pcm_bytes, wav_rate, self.sample_rate)
+        def _decode_and_chunk() -> list[bytes]:
+            wav_bytes = base64.b64decode(tts.audio_base64)
+            pcm_bytes, wav_rate = wav_bytes_to_pcm16(wav_bytes)
+            if wav_rate != self.sample_rate:
+                pcm_bytes = resample_pcm16(pcm_bytes, wav_rate, self.sample_rate)
+            return chunk_pcm_for_exotel(pcm_bytes, sample_rate=self.sample_rate)
 
-        chunks = chunk_pcm_for_exotel(pcm_bytes, sample_rate=self.sample_rate)
+        chunks = await asyncio.to_thread(_decode_and_chunk)
         await self._stream_pcm_chunks(chunks, label="reply")
         return tts.tts_ms
 
@@ -805,7 +810,7 @@ class _ExotelLiveRunner:
             agent_cfg = await get_agent_settings(pool)
             stt_hint = resolve_stt_language_hint(agent_cfg, session.get("language"))
 
-            wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=self.sample_rate)
+            wav_bytes = await asyncio.to_thread(pcm16_to_wav_bytes, pcm_bytes, self.sample_rate)
             keyterms = await get_stt_keyterms(pool, limit=50)
             stt = await transcribe_audio(
                 audio_bytes=wav_bytes,

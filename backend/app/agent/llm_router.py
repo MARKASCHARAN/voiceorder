@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 from opentelemetry.trace import StatusCode
 
@@ -126,17 +128,49 @@ def _sanitize_messages(messages: list[dict[str, Any]], provider_name: str = "gro
     return cleaned
 
 
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
+
+
+def _parse_duration_seconds(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    try:
+        val = float(text)
+        return val if val > 0 else None
+    except ValueError:
+        pass
+    matches = _DURATION_PART_RE.findall(text)
+    if not matches:
+        return None
+    total = 0.0
+    for amount_s, unit in matches:
+        amount = float(amount_s)
+        if unit == "ms":
+            total += amount / 1000.0
+        elif unit == "s":
+            total += amount
+        elif unit == "m":
+            total += amount * 60.0
+        elif unit == "h":
+            total += amount * 3600.0
+    return total if total > 0 else None
+
+
 def _parse_retry_after(exc: APIStatusError, default_seconds: float = 60.0) -> float:
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None) or {}
-    raw = headers.get("retry-after") or headers.get("Retry-After")
-    if raw is not None:
-        try:
-            val = float(raw)
-            if val > 0:
-                return min(val, 300.0)
-        except (TypeError, ValueError):
-            pass
+    for header_name in (
+        "retry-after",
+        "Retry-After",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+    ):
+        parsed = _parse_duration_seconds(headers.get(header_name))
+        if parsed is not None:
+            return min(parsed, 300.0)
     return default_seconds
 
 
@@ -220,18 +254,36 @@ class MultiProviderLLMRouter:
 
         self.health: dict[str, ProviderHealth] = {}
         self.clients: dict[str, Any] = clients or {}
+        self._http_clients: list[httpx.AsyncClient] = []
+        bounded_timeout = min(float(settings.llm_timeout_seconds), 8.0)
         for name, cfg in self.provider_configs.items():
             has_client = name in self.clients
             configured = bool(cfg.api_key or has_client)
             self.health[name] = ProviderHealth(name=name, model=cfg.model, configured=configured)
             if not has_client and cfg.api_key:
+                http_client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(bounded_timeout, connect=min(4.0, bounded_timeout)),
+                    limits=httpx.Limits(
+                        max_connections=20,
+                        max_keepalive_connections=10,
+                        keepalive_expiry=60.0,
+                    ),
+                )
+                self._http_clients.append(http_client)
                 self.clients[name] = AsyncOpenAI(
                     api_key=cfg.api_key,
                     base_url=cfg.base_url,
-                    timeout=settings.llm_timeout_seconds,
+                    timeout=bounded_timeout,
                     max_retries=0,
+                    http_client=http_client,
                     default_headers=cfg.extra_headers or None,
                 )
+
+    async def aclose(self) -> None:
+        """Close pooled HTTP clients owned by this router."""
+        for client in self._http_clients:
+            await client.aclose()
+        self._http_clients.clear()
 
     def reset_provider_cooldown(self, provider_name: str | None = None) -> None:
         targets = [provider_name] if provider_name else list(self.health.keys())
