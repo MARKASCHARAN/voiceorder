@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AudioLines,
   CheckCircle2,
   ChevronDown,
   Clock,
@@ -32,6 +33,7 @@ import {
   fetchRetailers,
   fetchTelephonyStatus,
   placeOutboundCall,
+  previewAgentVoice,
   sendAudioTurn,
   sendTextTurn,
   setCallDraftItem,
@@ -58,6 +60,18 @@ type AgentPhase =
 type CatalogueFilter = "All" | "OTC" | "Low Stock" | "Rx Restricted";
 
 const MAX_RECORD_SECONDS = 28;
+const SILENCE_HANG_MS = 750;
+const LONG_SILENCE_HANG_MS = 1000;
+const LONG_UTTERANCE_THRESHOLD_MS = 3000;
+const MIN_SPEECH_MS = 400;
+const BARGE_IN_HOLD_MS = 300;
+const FILLER_DELAY_MS = 600;
+
+const FILLER_PHRASES: Record<string, string> = {
+  "te-IN": "సరే అండి...",
+  "hi-IN": "एक मिनट...",
+  "en-IN": "One sec...",
+};
 
 const SAMPLE_LINES = [
   "Mujhe paracetamol chahiye",
@@ -187,6 +201,17 @@ export function CallerView({
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [callElapsedSeconds, setCallElapsedSeconds] = useState(0);
   const [autoSpeak, setAutoSpeak] = useState(true);
+  const [ambienceEnabled, setAmbienceEnabled] = useState<boolean>(() => {
+    if (typeof window === "undefined") return true;
+    return window.localStorage.getItem("vo_ambience_enabled") !== "false";
+  });
+  const [ambienceVolumePct, setAmbienceVolumePct] = useState<number>(() => {
+    if (typeof window === "undefined") return 9;
+    const raw = Number(window.localStorage.getItem("vo_ambience_volume_pct"));
+    return Number.isFinite(raw) ? Math.max(0, Math.min(15, Math.round(raw))) : 9;
+  });
+  const [handsFree, setHandsFree] = useState(true);
+  const [liveMicActive, setLiveMicActive] = useState(false);
   const [maskPhone, setMaskPhone] = useState(true);
   const [slipModalOpen, setSlipModalOpen] = useState(false);
 
@@ -195,11 +220,63 @@ export function CallerView({
   const [callbackSavedMsg, setCallbackSavedMsg] = useState<string | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const manualStreamRef = useRef<MediaStream | null>(null);
+  const liveStreamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const vadIntervalRef = useRef<number | null>(null);
+  const startingMicRef = useRef(false);
+
+  // Shared phone-line warmth bus & speaker-only comfort ambience refs
+  const phoneBusInputRef = useRef<AudioNode | null>(null);
+  const ambienceBufferRef = useRef<AudioBuffer | null>(null);
+  const ambienceFetchPromiseRef = useRef<Promise<AudioBuffer | null> | null>(null);
+  const ambienceSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const ambienceGainRef = useRef<GainNode | null>(null);
+  const ambienceStartingRef = useRef<boolean>(false);
+  const ttsSourceRef = useRef<AudioBufferSourceNode | null>(null);
+
+  // Filler audio pre-cache & 600ms delay handle
+  const fillerCacheRef = useRef<Record<string, string>>({});
+  const fillerInFlightRef = useRef<Record<string, boolean>>({});
+  const fillerTimerRef = useRef<number | null>(null);
+  const fillerSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const fillerAudioRef = useRef<HTMLAudioElement | null>(null);
+  const fillerUsedSpeechRef = useRef<boolean>(false);
+  const lastLangRef = useRef<string>("hi-IN");
+
   const chunksRef = useRef<BlobPart[]>([]);
   const recordTimerRef = useRef<number | null>(null);
+  const recordingModeRef = useRef<"hands_free" | "manual">("manual");
+  const recordingStartedAtRef = useRef<number>(0);
+  const lastVoicedAtRef = useRef<number>(0);
+  const voicedMsTotalRef = useRef<number>(0);
+  const discardRecordingRef = useRef<boolean>(false);
+  const noiseFloorRef = useRef<number>(0.012);
+  const bargeInAccMsRef = useRef<number>(0);
+
+  const turnEpochRef = useRef<number>(0);
+  const inFlightAbortRef = useRef<AbortController | null>(null);
+
+  const phaseRef = useRef<AgentPhase>("Idle");
+  const callIdRef = useRef<string | null>(null);
+  const isCallOpenRef = useRef<boolean>(false);
+  const isPstnSessionRef = useRef<boolean>(false);
+  const handsFreeRef = useRef<boolean>(true);
+  const autoSpeakRef = useRef<boolean>(true);
+  const ambienceEnabledRef = useRef<boolean>(true);
+  const ambienceVolumePctRef = useRef<number>(9);
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const prevTotalRef = useRef<number | null>(null);
+
+  function setPhaseSync(next: AgentPhase) {
+    phaseRef.current = next;
+    setPhase(next);
+    duckAmbience(next === "Speaking");
+  }
 
   useEffect(() => {
     fetchRetailers()
@@ -228,7 +305,40 @@ export function CallerView({
   const draft = bundle?.draft;
   const isPstnSession = session?.direction === "outbound" || session?.direction === "inbound";
   const isCallOpen = Boolean(session && !["completed", "ended", "failed"].includes(session.status));
+  const isReviewLocked =
+    session?.status === "handoff_requested" ||
+    session?.status === "human_connected" ||
+    draft?.status === "human_review";
   const isUnanswered = session?.status === "no_answer" || session?.status === "unanswered";
+
+  callIdRef.current = callId;
+  isCallOpenRef.current = isCallOpen;
+  isPstnSessionRef.current = isPstnSession;
+  handsFreeRef.current = handsFree;
+  autoSpeakRef.current = autoSpeak;
+  ambienceEnabledRef.current = ambienceEnabled;
+  ambienceVolumePctRef.current = ambienceVolumePct;
+  if (session?.language && (session.language === "te-IN" || session.language === "hi-IN" || session.language === "en-IN")) {
+    lastLangRef.current = session.language;
+  }
+
+  useEffect(() => {
+    if (!isCallOpen && (liveMicActive || ambienceGainRef.current)) {
+      teardownLiveMic();
+    }
+  }, [isCallOpen, liveMicActive]);
+
+  useEffect(() => {
+    return () => {
+      teardownLiveMic();
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+      phoneBusInputRef.current = null;
+      ambienceBufferRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!callId) return;
@@ -339,31 +449,513 @@ export function CallerView({
     if (match) setDialPhone(match.phone);
   }
 
-  function playReplyAudio(audioBase64: string | null, text: string, lang: string) {
-    if (!autoSpeak || !text) {
-      setPhase("Idle");
+  function ensureWarmAudioContext(): AudioContext | null {
+    if (typeof window === "undefined") return null;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!audioCtxRef.current || audioCtxRef.current.state === "closed") {
+      audioCtxRef.current = new AudioCtx();
+      phoneBusInputRef.current = null;
+      ambienceBufferRef.current = null;
+    }
+    if (audioCtxRef.current.state === "suspended") {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+    return audioCtxRef.current;
+  }
+
+  function ensurePhoneLineBus(ctx: AudioContext): AudioNode | null {
+    if (phoneBusInputRef.current) return phoneBusInputRef.current;
+    try {
+      const phoneHp = ctx.createBiquadFilter();
+      phoneHp.type = "highpass";
+      phoneHp.frequency.value = 180;
+      phoneHp.Q.value = 0.707;
+
+      const phoneLp = ctx.createBiquadFilter();
+      phoneLp.type = "lowpass";
+      phoneLp.frequency.value = 3600;
+      phoneLp.Q.value = 0.707;
+
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -18;
+      comp.knee.value = 12;
+      comp.ratio.value = 3.2;
+      comp.attack.value = 0.008;
+      comp.release.value = 0.16;
+
+      phoneHp.connect(phoneLp);
+      phoneLp.connect(comp);
+      comp.connect(ctx.destination);
+      phoneBusInputRef.current = phoneHp;
+      return phoneHp;
+    } catch {
+      return null;
+    }
+  }
+
+  function buildProceduralFallbackBuffer(ctx: AudioContext): AudioBuffer {
+    const length = ctx.sampleRate * 4;
+    const buf = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    let brown = 0;
+    let b0 = 0;
+    let b1 = 0;
+    for (let i = 0; i < length; i += 1) {
+      const white = Math.random() * 2 - 1;
+      brown = (brown + 0.02 * white) / 1.02;
+      b0 = 0.997 * b0 + white * 0.029;
+      b1 = 0.985 * b1 + white * 0.032;
+      data[i] = Math.max(-0.4, Math.min(0.4, brown * 1.1 + (b0 + b1) * 0.06));
+    }
+    return buf;
+  }
+
+  async function loadAmbienceBuffer(ctx: AudioContext): Promise<AudioBuffer | null> {
+    if (ambienceBufferRef.current) return ambienceBufferRef.current;
+    if (!ambienceFetchPromiseRef.current) {
+      ambienceFetchPromiseRef.current = fetch("/audio/call-center-ambience.mp3")
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const ab = await res.arrayBuffer();
+          return await ctx.decodeAudioData(ab);
+        })
+        .catch(() => buildProceduralFallbackBuffer(ctx))
+        .then((buf) => {
+          ambienceBufferRef.current = buf;
+          ambienceFetchPromiseRef.current = null;
+          return buf;
+        });
+    }
+    return ambienceFetchPromiseRef.current;
+  }
+
+  async function decodeBase64AudioBuffer(ctx: AudioContext, b64: string): Promise<AudioBuffer> {
+    const bin = window.atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return await ctx.decodeAudioData(bytes.buffer.slice(0));
+  }
+
+  function stopFillerCue() {
+    if (fillerTimerRef.current) {
+      window.clearTimeout(fillerTimerRef.current);
+      fillerTimerRef.current = null;
+    }
+    if (fillerSourceRef.current) {
+      try {
+        fillerSourceRef.current.onended = null;
+        fillerSourceRef.current.stop();
+        fillerSourceRef.current.disconnect();
+      } catch {
+        // Ignore
+      }
+      fillerSourceRef.current = null;
+    }
+    if (fillerAudioRef.current) {
+      try {
+        fillerAudioRef.current.pause();
+        fillerAudioRef.current.currentTime = 0;
+      } catch {
+        // Ignore
+      }
+      fillerAudioRef.current = null;
+    }
+    if (fillerUsedSpeechRef.current && typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      fillerUsedSpeechRef.current = false;
+    }
+  }
+
+  function warmupFillerClip(langCode: string) {
+    const lang = langCode === "te-IN" || langCode === "en-IN" ? langCode : "hi-IN";
+    if (fillerCacheRef.current[lang] || fillerInFlightRef.current[lang]) return;
+    fillerInFlightRef.current[lang] = true;
+    previewAgentVoice({
+      language_code: lang,
+      tts_pace: 1.05,
+      tts_provider: "cartesia",
+      text: FILLER_PHRASES[lang],
+    })
+      .then((res) => {
+        if (res.ok && res.audio_base64) {
+          fillerCacheRef.current[lang] = res.audio_base64;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        fillerInFlightRef.current[lang] = false;
+      });
+  }
+
+  function playFillerCue(langCode: string, expectedEpoch: number) {
+    if (expectedEpoch !== turnEpochRef.current || !isCallOpenRef.current || !autoSpeakRef.current) {
+      return;
+    }
+    const lang = langCode === "te-IN" || langCode === "en-IN" ? langCode : "hi-IN";
+    const cachedB64 = fillerCacheRef.current[lang];
+    if (cachedB64) {
+      const ctx = ensureWarmAudioContext();
+      const busIn = ctx ? ensurePhoneLineBus(ctx) : null;
+      if (ctx && busIn) {
+        decodeBase64AudioBuffer(ctx, cachedB64)
+          .then((audioBuf) => {
+            if (expectedEpoch !== turnEpochRef.current || !isCallOpenRef.current || !autoSpeakRef.current) {
+              return;
+            }
+            const src = ctx.createBufferSource();
+            src.buffer = audioBuf;
+            const g = ctx.createGain();
+            g.gain.value = 0.85;
+            src.connect(g);
+            g.connect(busIn);
+            fillerSourceRef.current = src;
+            src.onended = () => {
+              if (fillerSourceRef.current === src) fillerSourceRef.current = null;
+            };
+            src.start();
+          })
+          .catch(() => {});
+        return;
+      }
+      try {
+        const audio = new Audio(`data:audio/wav;base64,${cachedB64}`);
+        audio.volume = 0.85;
+        fillerAudioRef.current = audio;
+        audio.onended = () => {
+          if (fillerAudioRef.current === audio) fillerAudioRef.current = null;
+        };
+        audio.play().catch(() => {});
+        return;
+      } catch {
+        // Fall through
+      }
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        const utter = new SpeechSynthesisUtterance(FILLER_PHRASES[lang]);
+        utter.lang = lang;
+        utter.rate = 1.08;
+        utter.volume = 0.65;
+        fillerUsedSpeechRef.current = true;
+        utter.onend = () => {
+          fillerUsedSpeechRef.current = false;
+        };
+        window.speechSynthesis.speak(utter);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  function duckAmbience(isSpeaking: boolean) {
+    const ctx = audioCtxRef.current;
+    const gainNode = ambienceGainRef.current;
+    if (!ctx || !gainNode) return;
+    const baseGain = Math.max(0, Math.min(0.15, ambienceVolumePctRef.current / 100));
+    const targetGain = baseGain <= 0.0001 ? 0.0001 : isSpeaking ? baseGain * 0.58 : baseGain;
+    try {
+      const now = ctx.currentTime;
+      gainNode.gain.cancelScheduledValues(now);
+      gainNode.gain.setValueAtTime(Math.max(0.0001, gainNode.gain.value), now);
+      gainNode.gain.linearRampToValueAtTime(targetGain, now + 0.2);
+    } catch {
+      // Ignore ramp edge cases
+    }
+  }
+
+  function stopAmbience() {
+    ambienceStartingRef.current = false;
+    const ctx = audioCtxRef.current;
+    const gainNode = ambienceGainRef.current;
+    const src = ambienceSourceRef.current;
+    ambienceGainRef.current = null;
+    ambienceSourceRef.current = null;
+
+    if (!ctx || !gainNode) return;
+    try {
+      const now = ctx.currentTime;
+      gainNode.gain.cancelScheduledValues(now);
+      gainNode.gain.setValueAtTime(Math.max(0.0001, gainNode.gain.value), now);
+      gainNode.gain.linearRampToValueAtTime(0.0001, now + 0.22);
+      window.setTimeout(() => {
+        try {
+          src?.stop();
+          src?.disconnect();
+          gainNode.disconnect();
+        } catch {
+          // Ignore already stopped
+        }
+      }, 260);
+    } catch {
+      // Ignore cleanup failures
+    }
+  }
+
+  async function startAmbience() {
+    if (
+      !ambienceEnabledRef.current ||
+      !autoSpeakRef.current ||
+      !isCallOpenRef.current ||
+      isPstnSessionRef.current ||
+      ambienceVolumePctRef.current <= 0
+    ) {
+      return;
+    }
+    if (ambienceGainRef.current || ambienceStartingRef.current) return;
+    const ctx = ensureWarmAudioContext();
+    if (!ctx) return;
+    const busIn = ensurePhoneLineBus(ctx);
+    if (!busIn) return;
+
+    ambienceStartingRef.current = true;
+    try {
+      const buf = await loadAmbienceBuffer(ctx);
+      if (
+        !buf ||
+        !ambienceEnabledRef.current ||
+        !autoSpeakRef.current ||
+        !isCallOpenRef.current ||
+        isPstnSessionRef.current ||
+        ambienceGainRef.current
+      ) {
+        return;
+      }
+
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+
+      // Indistinct distant call-center walla filter (280 Hz - 2,500 Hz)
+      const hp = ctx.createBiquadFilter();
+      hp.type = "highpass";
+      hp.frequency.value = 280;
+      hp.Q.value = 0.7;
+
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 2500;
+      lp.Q.value = 0.7;
+
+      const gainNode = ctx.createGain();
+      const baseGain = Math.max(0.0001, Math.min(0.15, ambienceVolumePctRef.current / 100));
+      const targetGain = phaseRef.current === "Speaking" ? baseGain * 0.58 : baseGain;
+      const now = ctx.currentTime;
+      gainNode.gain.setValueAtTime(0.0001, now);
+      gainNode.gain.linearRampToValueAtTime(targetGain, now + 0.3);
+
+      src.connect(hp);
+      hp.connect(lp);
+      lp.connect(gainNode);
+      gainNode.connect(busIn);
+      src.start();
+
+      ambienceSourceRef.current = src;
+      ambienceGainRef.current = gainNode;
+    } catch {
+      // Non-critical if Web Audio playback fails
+    } finally {
+      ambienceStartingRef.current = false;
+    }
+  }
+
+  function playThinkingLookupCue() {
+    if (!ambienceEnabledRef.current || !autoSpeakRef.current || !isCallOpenRef.current) return;
+    const ctx = ensureWarmAudioContext();
+    const busIn = ctx ? ensurePhoneLineBus(ctx) : null;
+    if (!ctx || !busIn) return;
+    try {
+      const base = ctx.currentTime;
+      [0, 0.095].forEach((offset, idx) => {
+        const osc = ctx.createOscillator();
+        const filter = ctx.createBiquadFilter();
+        const g = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = idx === 0 ? 480 : 380;
+        filter.type = "bandpass";
+        filter.frequency.value = 600;
+        filter.Q.value = 1.5;
+        g.gain.setValueAtTime(0.0001, base + offset);
+        g.gain.linearRampToValueAtTime(0.014, base + offset + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.0001, base + offset + 0.045);
+        osc.connect(filter);
+        filter.connect(g);
+        g.connect(busIn);
+        osc.start(base + offset);
+        osc.stop(base + offset + 0.05);
+      });
+    } catch {
+      // Ignore
+    }
+  }
+
+  function abortPlaybackAndPendingTurn() {
+    turnEpochRef.current += 1;
+    stopFillerCue();
+    if (inFlightAbortRef.current) {
+      inFlightAbortRef.current.abort();
+      inFlightAbortRef.current = null;
+    }
+    if (ttsSourceRef.current) {
+      try {
+        ttsSourceRef.current.onended = null;
+        ttsSourceRef.current.stop();
+        ttsSourceRef.current.disconnect();
+      } catch {
+        // Ignore
+      }
+      ttsSourceRef.current = null;
+    }
+    if (audioRef.current) {
+      try {
+        audioRef.current.onended = null;
+        audioRef.current.onerror = null;
+        audioRef.current.pause();
+        audioRef.current.currentTime = 0;
+      } catch {
+        // Ignore cleanup errors
+      }
+      audioRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }
+
+  function teardownLiveMic() {
+    abortPlaybackAndPendingTurn();
+    stopAmbience();
+    bargeInAccMsRef.current = 0;
+    if (vadIntervalRef.current) {
+      window.clearInterval(vadIntervalRef.current);
+      vadIntervalRef.current = null;
+    }
+    if (recordTimerRef.current) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      discardRecordingRef.current = true;
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stop race
+      }
+    }
+    mediaRecorderRef.current = null;
+    if (micSourceRef.current) {
+      try {
+        micSourceRef.current.disconnect();
+      } catch {
+        // Ignore
+      }
+      micSourceRef.current = null;
+    }
+    if (liveStreamRef.current) {
+      liveStreamRef.current.getTracks().forEach((t) => t.stop());
+      liveStreamRef.current = null;
+    }
+    if (manualStreamRef.current) {
+      manualStreamRef.current.getTracks().forEach((t) => t.stop());
+      manualStreamRef.current = null;
+    }
+    analyserRef.current = null;
+    setLiveMicActive(false);
+    setIsRecording(false);
+    setRecordSeconds(0);
+    setPhaseSync("Idle");
+  }
+
+  function playReplyAudio(
+    audioBase64: string | null,
+    text: string,
+    lang: string,
+    expectedEpoch: number
+  ) {
+    stopFillerCue();
+    if (expectedEpoch !== turnEpochRef.current || !isCallOpenRef.current) {
+      return;
+    }
+    if (!autoSpeakRef.current || !text) {
+      setPhaseSync("Idle");
       return;
     }
     if (audioBase64) {
-      try {
-        setPhase("Speaking");
-        if (audioRef.current) audioRef.current.pause();
-        const audio = new Audio(`data:audio/wav;base64,${audioBase64}`);
-        audioRef.current = audio;
-        audio.onended = () => setPhase("Idle");
-        audio.onerror = () => speakWithBrowserFallback(text, lang);
-        audio.play().catch(() => speakWithBrowserFallback(text, lang));
+      setPhaseSync("Speaking");
+      bargeInAccMsRef.current = 0;
+      const ctx = ensureWarmAudioContext();
+      const busIn = ctx ? ensurePhoneLineBus(ctx) : null;
+      if (ctx && busIn) {
+        decodeBase64AudioBuffer(ctx, audioBase64)
+          .then((audioBuf) => {
+            if (expectedEpoch !== turnEpochRef.current || !isCallOpenRef.current || !autoSpeakRef.current) {
+              return;
+            }
+            if (ttsSourceRef.current) {
+              try {
+                ttsSourceRef.current.onended = null;
+                ttsSourceRef.current.stop();
+                ttsSourceRef.current.disconnect();
+              } catch {
+                // Ignore
+              }
+            }
+            const src = ctx.createBufferSource();
+            src.buffer = audioBuf;
+            src.connect(busIn);
+            ttsSourceRef.current = src;
+            src.onended = () => {
+              if (ttsSourceRef.current === src) ttsSourceRef.current = null;
+              if (expectedEpoch === turnEpochRef.current) {
+                setPhaseSync("Idle");
+              }
+            };
+            src.start();
+          })
+          .catch(() => {
+            playHtmlAudioFallback(audioBase64, text, lang, expectedEpoch);
+          });
         return;
-      } catch {
-        // fall through
       }
+      playHtmlAudioFallback(audioBase64, text, lang, expectedEpoch);
+      return;
     }
-    speakWithBrowserFallback(text, lang);
+    speakWithBrowserFallback(text, lang, expectedEpoch);
   }
 
-  function speakWithBrowserFallback(text: string, lang: string) {
+  function playHtmlAudioFallback(
+    audioBase64: string,
+    text: string,
+    lang: string,
+    expectedEpoch: number
+  ) {
+    try {
+      if (audioRef.current) audioRef.current.pause();
+      const audio = new Audio(`data:audio/wav;base64,${audioBase64}`);
+      audioRef.current = audio;
+      audio.onended = () => {
+        if (expectedEpoch === turnEpochRef.current) {
+          setPhaseSync("Idle");
+        }
+      };
+      audio.onerror = () => speakWithBrowserFallback(text, lang, expectedEpoch);
+      audio.play().catch(() => speakWithBrowserFallback(text, lang, expectedEpoch));
+    } catch {
+      speakWithBrowserFallback(text, lang, expectedEpoch);
+    }
+  }
+
+  function speakWithBrowserFallback(text: string, lang: string, expectedEpoch: number) {
+    stopFillerCue();
+    if (expectedEpoch !== turnEpochRef.current || !isCallOpenRef.current) {
+      return;
+    }
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      setPhase("Idle");
+      setPhaseSync("Idle");
       return;
     }
     try {
@@ -371,34 +963,387 @@ export function CallerView({
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = lang || "en-IN";
       utter.rate = 1.0;
-      setPhase("Speaking");
-      utter.onend = () => setPhase("Idle");
-      utter.onerror = () => setPhase("Idle");
+      setPhaseSync("Speaking");
+      bargeInAccMsRef.current = 0;
+      utter.onend = () => {
+        if (expectedEpoch === turnEpochRef.current) {
+          setPhaseSync("Idle");
+        }
+      };
+      utter.onerror = () => {
+        if (expectedEpoch === turnEpochRef.current) {
+          setPhaseSync("Idle");
+        }
+      };
       window.speechSynthesis.speak(utter);
     } catch {
-      setPhase("Idle");
+      if (expectedEpoch === turnEpochRef.current) {
+        setPhaseSync("Idle");
+      }
+    }
+  }
+
+  function beginRecorderOnStream(stream: MediaStream, mode: "hands_free" | "manual") {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+      return;
+    }
+    const activeCid = callIdRef.current;
+    if (!activeCid) return;
+
+    const mimeType = getSupportedMimeType();
+    const recorder = mimeType
+      ? new MediaRecorder(stream, { mimeType })
+      : new MediaRecorder(stream);
+
+    chunksRef.current = [];
+    discardRecordingRef.current = false;
+    recordingModeRef.current = mode;
+    const now = performance.now();
+    recordingStartedAtRef.current = now;
+    lastVoicedAtRef.current = now;
+    voicedMsTotalRef.current = mode === "hands_free" ? 50 : MIN_SPEECH_MS;
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data.size > 0) chunksRef.current.push(ev.data);
+    };
+
+    recorder.onstop = async () => {
+      mediaRecorderRef.current = null;
+      if (recordTimerRef.current) {
+        window.clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      if (mode === "manual" && manualStreamRef.current) {
+        manualStreamRef.current.getTracks().forEach((t) => t.stop());
+        manualStreamRef.current = null;
+      }
+      setIsRecording(false);
+      setRecordSeconds(0);
+
+      const currentCid = callIdRef.current;
+      if (discardRecordingRef.current || !isCallOpenRef.current || !currentCid) {
+        discardRecordingRef.current = false;
+        setPhaseSync("Idle");
+        return;
+      }
+
+      const actualType = recorder.mimeType || mimeType || "audio/webm";
+      const blob = new Blob(chunksRef.current, { type: actualType });
+
+      if (mode === "hands_free") {
+        // Ignore tiny <400 ms clicks, coughs, or empty blobs silently
+        if (voicedMsTotalRef.current < MIN_SPEECH_MS || blob.size < 1000) {
+          setPhaseSync("Idle");
+          return;
+        }
+      } else if (blob.size < 400) {
+        setErrorMsg("Recording too short — hold Speak for at least 1 second.");
+        setPhaseSync("Idle");
+        return;
+      }
+
+      const ext = actualType.includes("mp4") ? "m4a" : actualType.includes("ogg") ? "ogg" : "webm";
+      const myEpoch = ++turnEpochRef.current;
+      const controller = new AbortController();
+      if (inFlightAbortRef.current) inFlightAbortRef.current.abort();
+      inFlightAbortRef.current = controller;
+
+      stopFillerCue();
+      playThinkingLookupCue();
+      setPhaseSync("Transcribing");
+      fillerTimerRef.current = window.setTimeout(() => {
+        if (
+          myEpoch === turnEpochRef.current &&
+          isCallOpenRef.current &&
+          autoSpeakRef.current &&
+          (phaseRef.current === "Transcribing" || phaseRef.current === "Thinking")
+        ) {
+          playFillerCue(lastLangRef.current, myEpoch);
+        }
+      }, FILLER_DELAY_MS);
+
+      try {
+        const res = await sendAudioTurn(currentCid, blob, `voice-turn.${ext}`, controller.signal);
+        stopFillerCue();
+        if (myEpoch !== turnEpochRef.current || !isCallOpenRef.current) {
+          return;
+        }
+        inFlightAbortRef.current = null;
+        applyTurnResponse(res, myEpoch);
+      } catch (err) {
+        stopFillerCue();
+        if ((err as Error)?.name === "AbortError" || myEpoch !== turnEpochRef.current) {
+          return;
+        }
+        inFlightAbortRef.current = null;
+        setPhaseSync("Idle");
+        setErrorMsg(err instanceof Error ? err.message : "Voice upload failed");
+      }
+    };
+
+    mediaRecorderRef.current = recorder;
+    recorder.start(200);
+    setIsRecording(true);
+    setRecordSeconds(0);
+    setPhaseSync("Listening");
+
+    if (mode === "manual") {
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordSeconds((prev) => {
+          if (prev + 1 >= MAX_RECORD_SECONDS) {
+            if (recorder.state !== "inactive") recorder.stop();
+            return MAX_RECORD_SECONDS;
+          }
+          return prev + 1;
+        });
+      }, 1000);
+    }
+  }
+
+  async function ensureLiveMicSession(): Promise<boolean> {
+    if (startingMicRef.current || liveStreamRef.current) {
+      return Boolean(liveStreamRef.current);
+    }
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      return false;
+    }
+    startingMicRef.current = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (!handsFreeRef.current || isPstnSessionRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+
+      const ctx = ensureWarmAudioContext();
+      if (!ctx) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      if (micSourceRef.current) {
+        try {
+          micSourceRef.current.disconnect();
+        } catch {
+          // Ignore
+        }
+      }
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+
+      liveStreamRef.current = stream;
+      micSourceRef.current = source;
+      analyserRef.current = analyser;
+      setLiveMicActive(true);
+
+      const timeDomain = new Uint8Array(analyser.fftSize);
+      vadIntervalRef.current = window.setInterval(() => {
+        if (!handsFreeRef.current || !isCallOpenRef.current || isPstnSessionRef.current) {
+          return;
+        }
+        const activeAnalyser = analyserRef.current;
+        if (!activeAnalyser) return;
+        activeAnalyser.getByteTimeDomainData(timeDomain);
+
+        let sumSq = 0;
+        for (let i = 0; i < timeDomain.length; i += 1) {
+          const norm = (timeDomain[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / timeDomain.length);
+        const now = performance.now();
+        const curPhase = phaseRef.current;
+        const rec = mediaRecorderRef.current;
+
+        // Slowly track room noise floor when idle
+        if (curPhase === "Idle" && (!rec || rec.state === "inactive") && rms < 0.045) {
+          noiseFloorRef.current = noiseFloorRef.current * 0.96 + rms * 0.04;
+        }
+
+        const normalThresh = Math.max(0.022, Math.min(0.075, noiseFloorRef.current * 2.4));
+        const bargeInThresh = Math.max(0.065, normalThresh * 2.4);
+
+        // Sustained barge-in detection during TTS or in-flight request (prevents speaker echo loops)
+        if (curPhase === "Speaking" || curPhase === "Transcribing" || curPhase === "Thinking") {
+          if (rms >= bargeInThresh) {
+            bargeInAccMsRef.current += 50;
+            if (bargeInAccMsRef.current >= BARGE_IN_HOLD_MS) {
+              bargeInAccMsRef.current = 0;
+              abortPlaybackAndPendingTurn();
+              if (liveStreamRef.current) {
+                beginRecorderOnStream(liveStreamRef.current, "hands_free");
+              }
+            }
+          } else {
+            bargeInAccMsRef.current = Math.max(0, bargeInAccMsRef.current - 50);
+          }
+          return;
+        }
+
+        bargeInAccMsRef.current = 0;
+
+        // Start hands-free utterance capture when caller starts talking
+        if (curPhase === "Idle" && (!rec || rec.state === "inactive")) {
+          if (rms >= normalThresh && liveStreamRef.current) {
+            beginRecorderOnStream(liveStreamRef.current, "hands_free");
+          }
+          return;
+        }
+
+        // Track adaptive silence hang-time (750ms short/normal, 1000ms past 3s) & max cap during active hands-free recording
+        if (
+          rec &&
+          rec.state === "recording" &&
+          recordingModeRef.current === "hands_free"
+        ) {
+          if (rms >= normalThresh) {
+            lastVoicedAtRef.current = now;
+            voicedMsTotalRef.current += 50;
+          }
+          const utteranceMs = now - recordingStartedAtRef.current;
+          const dynamicHangMs =
+            utteranceMs >= LONG_UTTERANCE_THRESHOLD_MS ? LONG_SILENCE_HANG_MS : SILENCE_HANG_MS;
+          const elapsedSec = Math.floor(utteranceMs / 1000);
+          setRecordSeconds(elapsedSec);
+          if (
+            now - lastVoicedAtRef.current >= dynamicHangMs ||
+            elapsedSec >= MAX_RECORD_SECONDS
+          ) {
+            rec.stop();
+          }
+        }
+      }, 50);
+
+      return true;
+    } catch {
+      setHandsFree(false);
+      setErrorMsg("Microphone permission unavailable — use Push-to-Talk or text input below.");
+      return false;
+    } finally {
+      startingMicRef.current = false;
+    }
+  }
+
+  async function handleToggleHandsFree() {
+    const next = !handsFree;
+    setHandsFree(next);
+    handsFreeRef.current = next;
+    if (!next) {
+      if (vadIntervalRef.current) {
+        window.clearInterval(vadIntervalRef.current);
+        vadIntervalRef.current = null;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording" && recordingModeRef.current === "hands_free") {
+        discardRecordingRef.current = true;
+        mediaRecorderRef.current.stop();
+      }
+      if (micSourceRef.current) {
+        try {
+          micSourceRef.current.disconnect();
+        } catch {
+          // Ignore
+        }
+        micSourceRef.current = null;
+      }
+      if (liveStreamRef.current) {
+        liveStreamRef.current.getTracks().forEach((t) => t.stop());
+        liveStreamRef.current = null;
+      }
+      analyserRef.current = null;
+      setLiveMicActive(false);
+    } else if (isCallOpen && !isPstnSession) {
+      await ensureLiveMicSession();
+    }
+  }
+
+  function handleToggleAmbience() {
+    const next = !ambienceEnabled;
+    setAmbienceEnabled(next);
+    ambienceEnabledRef.current = next;
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("vo_ambience_enabled", String(next));
+    }
+    if (!next) {
+      stopAmbience();
+    } else if (isCallOpen && autoSpeak && !isPstnSession) {
+      startAmbience();
+    }
+  }
+
+  function handleAmbienceVolumeChange(rawVal: number) {
+    const clamped = Math.max(0, Math.min(15, Math.round(rawVal)));
+    setAmbienceVolumePct(clamped);
+    ambienceVolumePctRef.current = clamped;
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("vo_ambience_volume_pct", String(clamped));
+    }
+    if (clamped === 0) {
+      stopAmbience();
+    } else if (ambienceGainRef.current) {
+      duckAmbience(phaseRef.current === "Speaking");
+    } else if (isCallOpen && autoSpeak && ambienceEnabledRef.current && !isPstnSession) {
+      startAmbience();
+    }
+  }
+
+  function handleToggleAutoSpeak() {
+    const next = !autoSpeak;
+    setAutoSpeak(next);
+    autoSpeakRef.current = next;
+    if (!next) {
+      stopFillerCue();
+      stopAmbience();
+      if (audioRef.current) audioRef.current.pause();
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    } else if (isCallOpen && ambienceEnabledRef.current && !isPstnSession) {
+      startAmbience();
     }
   }
 
   async function handleStartBrowserCall() {
+    teardownLiveMic();
     setErrorMsg(null);
     setCartNotice(null);
     setCallbackSavedMsg(null);
     setActiveProviderLabel("");
     setSamplesOpen(false);
     try {
+      ensureWarmAudioContext();
+      if (handsFreeRef.current) {
+        await ensureLiveMicSession();
+      }
       const rid = selectedRetailerId === "unknown" ? null : selectedRetailerId;
       const created = await createCall(rid);
+      isCallOpenRef.current = true;
+      isPstnSessionRef.current = false;
+      callIdRef.current = created.session.id;
+      lastLangRef.current = created.session.language || "hi-IN";
       setBundle(created);
+      startAmbience();
+      const greetEpoch = ++turnEpochRef.current;
       if (created.greeting_text) {
         playReplyAudio(
           created.greeting_audio_base64 ?? null,
           created.greeting_text,
-          created.session.language
+          created.session.language,
+          greetEpoch
         );
       }
+      window.setTimeout(() => {
+        warmupFillerClip(lastLangRef.current);
+      }, 1500);
       fetchProducts().then(setProducts).catch(() => {});
     } catch (err) {
+      teardownLiveMic();
       setErrorMsg(err instanceof Error ? err.message : "Failed to start browser voice session");
     }
   }
@@ -408,60 +1353,74 @@ export function CallerView({
       setErrorMsg("Enter a phone number (e.g. +9198...) to dial via Exotel.");
       return;
     }
+    teardownLiveMic();
     setErrorMsg(null);
     setCartNotice(null);
     setCallbackSavedMsg(null);
     setSamplesOpen(false);
-    setPhase("Dialing");
+    setPhaseSync("Dialing");
     try {
       const rid = selectedRetailerId === "unknown" ? null : selectedRetailerId;
       const initiated = await placeOutboundCall(dialPhone.trim(), rid);
       setBundle(initiated);
-      setPhase("Idle");
+      setPhaseSync("Idle");
     } catch (err) {
-      setPhase("Idle");
+      setPhaseSync("Idle");
       setErrorMsg(err instanceof Error ? err.message : "Failed to place Exotel call");
     }
   }
 
   async function handleEndCall() {
-    if (!callId) return;
-    if (isRecording) stopRecording();
+    const activeCid = callIdRef.current;
+    teardownLiveMic();
+    if (!activeCid) return;
     try {
-      const updated = await endCall(callId);
+      const updated = await endCall(activeCid);
       setBundle(updated);
-      setPhase("Idle");
+      setPhaseSync("Idle");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to end call");
     }
   }
 
-  function applyTurnResponse(res: TurnResponse) {
+  function applyTurnResponse(res: TurnResponse, expectedEpoch: number) {
+    if (expectedEpoch !== turnEpochRef.current || !isCallOpenRef.current) {
+      return;
+    }
+    if (res.language_code === "te-IN" || res.language_code === "hi-IN" || res.language_code === "en-IN") {
+      lastLangRef.current = res.language_code;
+      warmupFillerClip(res.language_code);
+    }
     setActiveProviderLabel(`${res.active_provider} · ${res.active_model}`);
     fetchCall(res.call_id).then(setBundle).catch(() => {});
     fetchProducts().then(setProducts).catch(() => {});
-    playReplyAudio(res.audio_base64, res.reply_text, res.language_code);
+    playReplyAudio(res.audio_base64, res.reply_text, res.language_code, expectedEpoch);
   }
 
   async function handleSendText(customText?: string) {
     const text = (customText ?? textInput).trim();
-    if (!text || !callId || phase !== "Idle") return;
+    const allowInterruptForText = Boolean(customText) && (phase === "Idle" || phase === "Speaking");
+    if (!text || !callId || (phase !== "Idle" && !allowInterruptForText)) return;
     if (!customText) setTextInput("");
+    abortPlaybackAndPendingTurn();
     setErrorMsg(null);
     setCartNotice(null);
     setSamplesOpen(false);
-    setPhase("Thinking");
+    const myEpoch = ++turnEpochRef.current;
+    setPhaseSync("Thinking");
     try {
       const res = await sendTextTurn(callId, text);
-      applyTurnResponse(res);
+      applyTurnResponse(res, myEpoch);
     } catch (err) {
-      setPhase("Idle");
-      setErrorMsg(err instanceof Error ? err.message : "Turn failed");
+      if (myEpoch === turnEpochRef.current) {
+        setPhaseSync("Idle");
+        setErrorMsg(err instanceof Error ? err.message : "Turn failed");
+      }
     }
   }
 
   async function handleCoPilotQty(productId: number, nextQty: number) {
-    if (!callId || copilotBusyId !== null) return;
+    if (!callId || copilotBusyId !== null || isReviewLocked) return;
     setCartNotice(null);
     setCopilotBusyId(productId);
     try {
@@ -480,62 +1439,27 @@ export function CallerView({
     if (!callId || isRecording) return;
     setErrorMsg(null);
     setCartNotice(null);
+    abortPlaybackAndPendingTurn();
+    if (handsFree && !isPstnSession && !liveStreamRef.current) {
+      await ensureLiveMicSession();
+    }
     try {
-      if (audioRef.current) audioRef.current.pause();
-      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mimeType = getSupportedMimeType();
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
-      chunksRef.current = [];
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunksRef.current.push(ev.data);
-      };
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        if (recordTimerRef.current) {
-          window.clearInterval(recordTimerRef.current);
-          recordTimerRef.current = null;
-        }
-        setIsRecording(false);
-        setRecordSeconds(0);
-
-        const actualType = recorder.mimeType || mimeType || "audio/webm";
-        const blob = new Blob(chunksRef.current, { type: actualType });
-        if (blob.size < 400) {
-          setErrorMsg("Recording too short — hold Speak for at least 1 second.");
-          setPhase("Idle");
-          return;
-        }
-        const ext = actualType.includes("mp4") ? "m4a" : actualType.includes("ogg") ? "ogg" : "webm";
-        setPhase("Transcribing");
-        try {
-          const res = await sendAudioTurn(callId, blob, `voice-turn.${ext}`);
-          applyTurnResponse(res);
-        } catch (err) {
-          setPhase("Idle");
-          setErrorMsg(err instanceof Error ? err.message : "Voice upload failed");
-        }
-      };
-
-      mediaRecorderRef.current = recorder;
-      recorder.start(250);
-      setIsRecording(true);
-      setRecordSeconds(0);
-      setPhase("Listening");
-      recordTimerRef.current = window.setInterval(() => {
-        setRecordSeconds((prev) => {
-          if (prev + 1 >= MAX_RECORD_SECONDS) {
-            recorder.stop();
-            return MAX_RECORD_SECONDS;
-          }
-          return prev + 1;
-        });
-      }, 1000);
+      const stream =
+        liveStreamRef.current ||
+        (await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        }));
+      if (!liveStreamRef.current) {
+        manualStreamRef.current = stream;
+      }
+      beginRecorderOnStream(stream, "manual");
     } catch {
       setErrorMsg("Microphone access denied or unavailable. Use text input below to continue.");
-      setPhase("Idle");
+      setPhaseSync("Idle");
     }
   }
 
@@ -601,7 +1525,27 @@ export function CallerView({
 
             <button
               type="button"
-              onClick={() => setAutoSpeak((v) => !v)}
+              onClick={handleToggleHandsFree}
+              title="Automatically detect speech & pauses continuously like a live phone call"
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs font-semibold transition ${
+                handsFree
+                  ? liveMicActive
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                    : "border-[#FED7AA] bg-[#FFF4EC] text-[#C2410C]"
+                  : "border-[#EAE5DD] bg-[#FAF8F5] text-[#57534E] hover:text-[#111111]"
+              }`}
+            >
+              {handsFree ? (
+                <Mic className="h-3.5 w-3.5" />
+              ) : (
+                <MicOff className="h-3.5 w-3.5" />
+              )}
+              {handsFree ? (liveMicActive ? "Live Mic On" : "Hands-Free") : "Push-to-Talk"}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleAutoSpeak}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[#EAE5DD] bg-[#FAF8F5] px-2.5 py-1 text-xs font-medium text-[#111111] transition hover:border-[#D6CFC4]"
             >
               {autoSpeak ? (
@@ -611,6 +1555,36 @@ export function CallerView({
               )}
               Audio {autoSpeak ? "On" : "Muted"}
             </button>
+
+            <div className="inline-flex items-center gap-1.5 rounded-xl border border-[#EAE5DD] bg-[#FAF8F5] px-2.5 py-1 text-xs">
+              <button
+                type="button"
+                onClick={handleToggleAmbience}
+                title="Multi-speaker Indian call-center background murmur (persisted; toggle off on speaker echo)"
+                className={`inline-flex items-center gap-1 font-medium transition ${
+                  ambienceEnabled && autoSpeak && ambienceVolumePct > 0
+                    ? "text-[#C2410C]"
+                    : "text-[#57534E] hover:text-[#111111]"
+                }`}
+              >
+                <AudioLines className="h-3.5 w-3.5" />
+                Ambience
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={15}
+                step={1}
+                disabled={!ambienceEnabled || !autoSpeak}
+                value={ambienceVolumePct}
+                onChange={(e) => handleAmbienceVolumeChange(Number(e.target.value))}
+                aria-label="Ambience volume percentage"
+                className="h-1 w-14 cursor-pointer accent-[#EA580C] disabled:opacity-40"
+              />
+              <span className="w-7 text-right font-mono text-[10px] tabular-nums text-[#57534E]">
+                {ambienceEnabled && autoSpeak ? `${ambienceVolumePct}%` : "Off"}
+              </span>
+            </div>
 
             <div className="inline-flex items-center gap-1.5 rounded-full border border-[#EAE5DD] bg-[#FAF8F5] px-2.5 py-1 text-xs">
               <span
@@ -774,17 +1748,35 @@ export function CallerView({
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-xs font-semibold tabular-nums text-[#111111]">
                 {timerMins}:{timerSecs}
               </span>
+              {!isPstnSession && handsFree && !liveMicActive && (
+                <button
+                  type="button"
+                  onClick={() => ensureLiveMicSession()}
+                  className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+                >
+                  Enable Live Mic
+                </button>
+              )}
+              {!isReviewLocked && (
+                <button
+                  type="button"
+                  disabled={phase !== "Idle" && phase !== "Speaking"}
+                  onClick={() => handleSendText("Please transfer me to the pharmacist now.")}
+                  className="rounded-lg border border-[#FED7AA] bg-[#FFF4EC] px-2.5 py-1 text-[11px] font-semibold text-[#C2410C] hover:bg-amber-100 disabled:opacity-40"
+                >
+                  Transfer to Pharmacist
+                </button>
+              )}
               <button
                 type="button"
-                disabled={phase !== "Idle"}
-                onClick={() => handleSendText("Please transfer me to the pharmacist now.")}
-                className="rounded-lg border border-[#FED7AA] bg-[#FFF4EC] px-2.5 py-1 text-[11px] font-semibold text-[#C2410C] hover:bg-amber-100 disabled:opacity-40"
+                onClick={handleEndCall}
+                className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
               >
-                Transfer to Pharmacist
+                End Call
               </button>
             </div>
           </div>
@@ -988,7 +1980,7 @@ export function CallerView({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={!isCallOpen || (phase !== "Idle" && !isRecording)}
+                disabled={!isCallOpen || (phase !== "Idle" && phase !== "Speaking" && !isRecording)}
                 onClick={isRecording ? stopRecording : startRecording}
                 className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition ${
                   isRecording
@@ -997,7 +1989,7 @@ export function CallerView({
                 } disabled:cursor-not-allowed disabled:opacity-40`}
               >
                 {isRecording ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                {isRecording ? "Stop" : "Speak"}
+                {isRecording ? "Send Now" : liveMicActive ? "Live" : "Speak"}
               </button>
 
               {!isPstnSession && (
@@ -1061,7 +2053,8 @@ export function CallerView({
                   </h2>
                   {session && (
                     <span className="inline-block text-[10px] font-medium text-[#57534E]">
-                      Session #{session.id.slice(0, 8)} · Isolated Call Cart
+                      Session #{session.id.slice(0, 8)} ·{" "}
+                      {isReviewLocked ? "Locked during pharmacist review" : "Isolated Call Cart"}
                     </span>
                   )}
                 </div>
@@ -1091,7 +2084,7 @@ export function CallerView({
               <div className="mt-3.5 space-y-2.5">
                 {draft.items.map((item) => {
                   const badge = scheduleBadge(item.schedule_type);
-                  const canEdit = isCallOpen && draft.status !== "confirmed";
+                  const canEdit = isCallOpen && draft.status !== "confirmed" && !isReviewLocked;
                   return (
                     <div
                       key={`${item.product_id}-${flashCartKey}`}
@@ -1234,6 +2227,7 @@ export function CallerView({
                     const canQuickAdd = Boolean(
                       isCallOpen &&
                         draft?.status !== "confirmed" &&
+                        !isReviewLocked &&
                         !restricted &&
                         p.stock > 0 &&
                         copilotBusyId !== p.id

@@ -91,13 +91,15 @@ export async function sendTextTurn(callId: string, text: string): Promise<TurnRe
 export async function sendAudioTurn(
   callId: string,
   blob: Blob,
-  filename: string
+  filename: string,
+  signal?: AbortSignal
 ): Promise<TurnResponse> {
   const form = new FormData();
   form.append("file", blob, filename);
   return apiFetch<TurnResponse>(`/api/calls/${callId}/turns/audio`, {
     method: "POST",
     body: form,
+    signal,
   });
 }
 
