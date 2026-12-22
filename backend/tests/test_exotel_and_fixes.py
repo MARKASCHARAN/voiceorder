@@ -309,14 +309,14 @@ async def test_agent_settings_three_languages_only_and_end_call_tool(db_pool, ac
                 "default_language": "en-IN",
                 "language_mode": "fixed",
                 "enabled_languages": ["te-IN", "hi-IN", "ta-IN", "kn-IN", "en-IN"],
-                "tts_speaker": "ishita_en_customer",
+                "tts_speaker": "roopa_en_conversational",
                 "tts_pace": 1.05,
                 "voice_notes": "Speak concisely and mention afternoon dispatch.",
                 "custom_greeting": "Hello! Ready for today's wholesale order?",
                 "language_voices": {
                     "te-IN": "pooja_te_conversation",
-                    "hi-IN": "ishita_enhi_customer",
-                    "en-IN": "simran_en_customer",
+                    "hi-IN": "sarika_hi_conversation",
+                    "en-IN": "simran_en_conversation",
                     "ta-IN": "aravind",
                 },
                 "custom_greetings": {"te-IN": "నమస్కారం!", "kn-IN": "Ignored"},
@@ -327,11 +327,11 @@ async def test_agent_settings_three_languages_only_and_end_call_tool(db_pool, ac
         assert saved["default_language"] == "en-IN"
         assert saved["language_mode"] == "fixed"
         assert saved["enabled_languages"] == ["te-IN", "hi-IN", "en-IN"]
-        assert saved["tts_speaker"] == "ishita_en_customer"
+        assert saved["tts_speaker"] == "roopa_en_conversational"
         assert saved["language_voices"] == {
             "te-IN": "pooja_te_conversation",
-            "hi-IN": "ishita_enhi_customer",
-            "en-IN": "simran_en_customer",
+            "hi-IN": "sarika_hi_conversation",
+            "en-IN": "simran_en_conversation",
         }
         assert saved["custom_greetings"]["te-IN"] == "నమస్కారం!"
         assert "kn-IN" not in saved["custom_greetings"]
@@ -1329,138 +1329,121 @@ async def test_production_hardening_guards_parallel_tools_dedup_locks_and_auth(d
 
 
 @pytest.mark.asyncio
-async def test_cartesia_voices_discovery_and_synthesis_fallback(test_settings):
-    from app.voice.cartesia import clear_cartesia_voice_cache, list_cartesia_voices
+async def test_sarvam_hindi_voices_catalog_and_synthesis_fallback(test_settings):
+    from app.api.call_store import CURATED_BULBUL_V4_VOICES, DEFAULT_LANGUAGE_VOICES
     from app.voice.tts import synthesize_speech
 
-    clear_cartesia_voice_cache()
-    cart_settings = test_settings.model_copy(
+    expected_hindi = [
+        ("aparna_hi_customer", "Aparna", "Customer support", "A professional, breathy and low female voice."),
+        ("chaitra_hi_customer", "Chaitra", "Customer support", "A warm and brisk female voice."),
+        ("sarika_hi_conversation", "Sarika", "Conversational", "A friendly, low and soft-spoken female voice."),
+        ("amit_hi_conversational", "Amit", "Conversational", "A flowing male voice."),
+        ("ashutosh_hi_conversational", "Ashutosh", "Conversational", "A brisk, flat and light male voice."),
+        ("sumit_hi_conversational", "Sumit", "Conversational", "A friendly, high and hushed male voice."),
+        ("aayan_hi_conversational", "Aayan", "Conversational", "A friendly, fast and expressive male voice."),
+        ("tarun_hi_sales", "Tarun", "Sales", "A confident, fast and expressive male voice."),
+    ]
+    hi_voices = [v for v in CURATED_BULBUL_V4_VOICES if v["lang"] == "hi-IN"]
+    assert [(v["id"], v["name"], v["role"], v["description"]) for v in hi_voices] == expected_hindi
+    assert DEFAULT_LANGUAGE_VOICES["hi-IN"] == "aparna_hi_customer"
+    removed_ids = {"shubh_enhi_ads", "simran_enhi_customer", "ishita_enhi_customer", "kavya_hi_conversational", "shubh_hi_ecomm", "simran_hi_sales"}
+    assert removed_ids.isdisjoint({v["id"] for v in hi_voices})
+
+    expected_english = [
+        ("roopa_en_conversational", "Roopa", "Conversational", "A friendly, expressive and full female voice."),
+        ("simran_en_conversation", "Simran", "Conversational", "A friendly, low and expressive female voice."),
+        ("deven_en_conversation", "Deven", "Conversational", "A very high, brisk and flat male voice."),
+        ("zarina_en_conversation", "Zarina", "Conversational", "A deep, full and flowing female voice."),
+    ]
+    en_voices = [v for v in CURATED_BULBUL_V4_VOICES if v["lang"] == "en-IN"]
+    assert [(v["id"], v["name"], v["role"], v["description"]) for v in en_voices] == expected_english
+    assert DEFAULT_LANGUAGE_VOICES["en-IN"] == "roopa_en_conversational"
+    assert {"ishita_en_customer", "simran_en_customer", "dev_en_conversational"}.isdisjoint({v["id"] for v in en_voices})
+
+    sarvam_settings = test_settings.model_copy(
         update={
-            "tts_provider": "auto",
-            "cartesia_api_key": "test-cartesia-key",
-            "cartesia_tts_model": "sonic-3.6",
-            "cartesia_api_version": "2026-08-14",
+            "tts_provider": "sarvam",
             "sarvam_api_key": "test-sarvam-key",
+            "sarvam_tts_model": "bulbul:v4-flash",
+            "sarvam_tts_speaker": "aparna_hi_customer",
         }
     )
 
-    sample_voices = [
-        {"id": "uuid-pierre", "name": "Pierre", "language": "fr", "gender": "male", "is_featured": True},
-        {"id": "uuid-daniel", "name": "Daniel", "description": "Clear British male", "language": "en", "gender": "masculine", "is_featured": True},
-        {"id": "uuid-aarav", "name": "Aarav", "description": "Warm adult male with Indian accent", "language": "en", "gender": "masculine", "is_featured": True},
-        {"id": "uuid-charan", "name": "Charan", "description": "Clear Concierge", "language": "te", "gender": "male", "is_featured": True},
-        {"id": "uuid-sindhu", "name": "Sindhu", "description": "Conversational Partner", "language": "te", "gender": "female", "is_featured": True},
-        {"id": "uuid-sagar", "name": "Sagar", "description": "Helpful Friend", "language": "en", "gender": "male", "is_featured": True},
-        {"id": "uuid-rohan", "name": "Rohan", "description": "Steady Communicator", "language": "hi", "gender": "male", "is_featured": True},
-    ]
-
     captured_tts_payloads: list[dict] = []
-    fake_wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
-    expected_b64 = base64.b64encode(fake_wav).decode("ascii")
-    cartesia_should_fail = {"flag": False}
+    fake_b64 = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="
+    sarvam_should_fail = {"flag": False}
 
     def handler(req: httpx.Request) -> httpx.Response:
-        if req.url.host == "api.cartesia.ai" and req.url.path == "/voices":
-            assert req.headers.get("authorization") == "Bearer test-cartesia-key"
-            assert req.headers.get("cartesia-version") == "2026-08-14"
-            return httpx.Response(200, json={"data": sample_voices, "has_more": False})
-        if req.url.host == "api.cartesia.ai" and req.url.path.startswith("/voices/"):
-            return httpx.Response(404, json={"error": "not found"})
-        if req.url.host == "api.cartesia.ai" and req.url.path == "/tts/bytes":
+        if req.url.host == "api.sarvam.ai" and req.url.path == "/text-to-speech":
+            assert req.headers.get("api-subscription-key") == "test-sarvam-key"
             captured_tts_payloads.append(json.loads(req.content.decode("utf-8")))
-            if cartesia_should_fail["flag"]:
+            if sarvam_should_fail["flag"]:
                 return httpx.Response(500, json={"error": "upstream error"})
-            return httpx.Response(200, content=fake_wav, headers={"Content-Type": "audio/wav"})
-        raise AssertionError(f"Sarvam TTS should not be called; unexpected URL: {req.url}")
+            return httpx.Response(200, json={"audios": [fake_b64]})
+        raise AssertionError(f"Unexpected URL: {req.url}")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
-        catalog = await list_cartesia_voices(cart_settings, http_client=mock_client, force_refresh=True)
-        assert catalog["configured"] is True
-        ids = {v["id"] for v in catalog["voices"]}
-        assert "uuid-pierre" not in ids
-        assert "uuid-daniel" not in ids  # Foreign British voice excluded; only Indian English kept
-        assert {"uuid-charan", "uuid-sindhu", "uuid-rohan", "uuid-sagar", "uuid-aarav"}.issubset(ids)
-        assert {v["id"] for v in catalog["voices_by_lang"]["te-IN"]} == {"uuid-charan", "uuid-sindhu"}
-        assert {v["id"] for v in catalog["voices_by_lang"]["hi-IN"]} == {"uuid-rohan"}
-        assert {"uuid-aarav", "uuid-sagar", "uuid-rohan"}.issubset({v["id"] for v in catalog["voices_by_lang"]["en-IN"]})
-        assert catalog["recommended_defaults"]["te-IN"] == "uuid-sindhu"
-        assert catalog["recommended_defaults"]["hi-IN"] == "uuid-rohan"
-        assert catalog["recommended_defaults"]["en-IN"] == "uuid-aarav"
-
         tts_ok = await synthesize_speech(
-            text="నమస్కారం, మీకు ఈరోజు ఏమి పంపాలి?",
-            preferred_lang="te-IN",
-            settings=cart_settings,
-            call_id="cart-test-1",
+            text="नमस्ते, दो पैकेट चाहिए।",
+            preferred_lang="hi-IN",
+            settings=sarvam_settings,
+            call_id="sarvam-test-1",
             speech_sample_rate=16000,
-            pace=2.0,
+            speaker_override="sarika_hi_conversation",
+            pace=1.1,
             http_client=mock_client,
         )
         assert tts_ok.ok is True
-        assert tts_ok.provider == "cartesia:sonic-3.6"
-        assert tts_ok.audio_base64 == expected_b64
+        assert tts_ok.provider == "bulbul:v4-flash"
+        assert tts_ok.audio_base64 == fake_b64
         payload = captured_tts_payloads[-1]
-        assert payload["model_id"] == "sonic-3.6"
-        assert payload["locale"] == "te-IN"
-        assert payload["normalization"] == "en-IN"
-        assert "language" not in payload
-        assert payload["voice"] == {"mode": "id", "id": "uuid-sindhu"}
-        assert payload["output_format"] == {"container": "wav", "encoding": "pcm_s16le", "sample_rate": 16000}
-        assert payload["generation_config"]["speed"] == 1.5
+        assert payload["model"] == "bulbul:v4-flash"
+        assert payload["language_code"] == "hi-IN"
+        assert payload["speaker"] == "sarika_hi_conversation"
+        assert payload["speech_sample_rate"] == 16000
+        assert payload["pace"] == 1.1
+        assert payload["enable_preprocessing"] is True
 
-        cartesia_should_fail["flag"] = True
+        sarvam_should_fail["flag"] = True
         tts_fallback = await synthesize_speech(
             text="नमस्ते, दो पैकेट चाहिए।",
             preferred_lang="hi-IN",
-            settings=cart_settings,
-            call_id="cart-test-2",
+            settings=sarvam_settings,
+            call_id="sarvam-test-2",
+            speaker_override="tarun_hi_sales",
             http_client=mock_client,
-            tts_provider="cartesia",
-            cartesia_voice_id="uuid-rohan",
         )
         assert tts_fallback.ok is False
         assert tts_fallback.provider == "browser_speech_synthesis"
         assert "upstream error" in (tts_fallback.error or "")
 
-    clear_cartesia_voice_cache()
-
 
 @pytest.mark.asyncio
-async def test_cartesia_agent_settings_api_and_backchannel_cache(db_pool, test_settings):
+async def test_sarvam_agent_settings_api_and_backchannel_cache(db_pool, test_settings):
     from app.api.call_store import get_agent_settings
     from app.api.rate_limit import InMemoryRateLimiter
     from app.api.routes_dashboard import agent_router
     from app.telephony.exotel_adapter import _BACKCHANNEL_CHUNKS_CACHE, clear_backchannel_cache
-    from app.voice.cartesia import clear_cartesia_voice_cache
     from app.voice.tts import resolve_tts_routing
 
-    clear_cartesia_voice_cache()
     clear_backchannel_cache()
-    _BACKCHANNEL_CHUNKS_CACHE[("te-IN", "auto", "stale-key", 8000)] = [b"\x00\x01"]
+    _BACKCHANNEL_CHUNKS_CACHE[("hi-IN", "sarvam", "stale-key", 8000)] = [b"\x00\x01"]
 
-    fake_wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
-    voices_data = [
-        {"id": "uuid-charan", "name": "Charan", "language": "te", "gender": "male", "is_featured": True},
-        {"id": "uuid-rohan", "name": "Rohan", "language": "hi", "gender": "male", "is_featured": True},
-        {"id": "uuid-sagar", "name": "Sagar", "language": "en", "gender": "male", "is_featured": True},
-    ]
+    fake_b64 = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="
 
     def handler(req: httpx.Request) -> httpx.Response:
-        if req.url.path == "/voices":
-            return httpx.Response(200, json={"data": voices_data})
-        if req.url.path.startswith("/voices/"):
-            return httpx.Response(404, json={"error": "not found"})
-        if req.url.path == "/tts/bytes":
+        if req.url.host == "api.sarvam.ai" and req.url.path == "/text-to-speech":
             body = json.loads(req.content.decode("utf-8"))
-            assert body["voice"]["id"] == "uuid-charan"
-            return httpx.Response(200, content=fake_wav, headers={"Content-Type": "audio/wav"})
+            assert body["speaker"] == "chaitra_hi_customer"
+            return httpx.Response(200, json={"audios": [fake_b64]})
         raise AssertionError(f"Unexpected request {req.url}")
 
     api_settings = test_settings.model_copy(
         update={
-            "tts_provider": "auto",
-            "cartesia_api_key": "test-cartesia-key",
-            "cartesia_tts_model": "sonic-3.6",
+            "tts_provider": "sarvam",
+            "sarvam_api_key": "test-sarvam-key",
+            "sarvam_tts_model": "bulbul:v4-flash",
+            "sarvam_tts_speaker": "aparna_hi_customer",
         }
     )
 
@@ -1477,8 +1460,8 @@ async def test_cartesia_agent_settings_api_and_backchannel_cache(db_pool, test_s
                 initial = await ac.get("/api/agent/settings")
                 assert initial.status_code == 200
                 initial_json = initial.json()
-                assert initial_json["cartesia"]["configured"] is True
-                assert len(initial_json["cartesia"]["voices"]) == 3
+                hi_list = [v for v in initial_json["voices"] if v["lang"] == "hi-IN"]
+                assert len(hi_list) == 8
 
                 updated = await ac.put(
                     "/api/agent/settings",
@@ -1486,13 +1469,16 @@ async def test_cartesia_agent_settings_api_and_backchannel_cache(db_pool, test_s
                         "default_language": "auto",
                         "language_mode": "auto_mirror",
                         "enabled_languages": ["te-IN", "hi-IN", "en-IN"],
-                        "tts_provider": "cartesia",
-                        "tts_speaker": "shubh_enhi_ads",
+                        "tts_provider": "sarvam",
+                        "tts_speaker": "aparna_hi_customer",
                         "tts_pace": 1.0,
-                        "voice_notes": "Keep Cartesia voice crisp",
+                        "voice_notes": "Use Sarvam Hindi voices",
                         "custom_greeting": "",
-                        "language_voices": {"te-IN": "kavitha_te_conversation", "hi-IN": "shubh_enhi_ads", "en-IN": "ishita_en_customer"},
-                        "cartesia_voices": {"te-IN": "uuid-charan", "hi-IN": "uuid-rohan", "en-IN": "uuid-sagar"},
+                        "language_voices": {
+                            "te-IN": "kavitha_te_conversation",
+                            "hi-IN": "chaitra_hi_customer",
+                            "en-IN": "roopa_en_conversational",
+                        },
                         "custom_greetings": {"te-IN": "", "hi-IN": "", "en-IN": ""},
                     },
                 )
@@ -1500,38 +1486,28 @@ async def test_cartesia_agent_settings_api_and_backchannel_cache(db_pool, test_s
                 assert len(_BACKCHANNEL_CHUNKS_CACHE) == 0
 
                 saved_cfg = await get_agent_settings(db_pool)
-                assert saved_cfg["tts_provider"] == "cartesia"
-                assert saved_cfg["cartesia_voices"]["te-IN"] == "uuid-charan"
+                assert saved_cfg["tts_provider"] == "sarvam"
+                assert saved_cfg["language_voices"]["hi-IN"] == "chaitra_hi_customer"
 
                 route = await resolve_tts_routing(saved_cfg, "hi-IN", api_settings, http_client=mock_client)
-                assert route["tts_provider"] == "cartesia"
-                assert route["cartesia_voice_id"] == "uuid-rohan"
-
-                refreshed = await ac.get("/api/agent/cartesia-voices?refresh=true")
-                assert refreshed.status_code == 200 and refreshed.json()["configured"] is True
+                assert route["tts_provider"] == "sarvam"
+                assert route["speaker_override"] == "chaitra_hi_customer"
 
                 preview = await ac.post(
                     "/api/agent/voice-preview",
-                    json={"language_code": "te-IN", "tts_speaker": "kavitha_te_conversation", "tts_pace": 1.0},
+                    json={"language_code": "hi-IN", "tts_speaker": "chaitra_hi_customer", "tts_pace": 1.0},
                 )
                 assert preview.status_code == 200
                 pjson = preview.json()
                 assert pjson["ok"] is True
-                assert pjson["tts_provider"] == "cartesia:sonic-3.6"
-                assert pjson["voice_id"] == "uuid-charan"
-                assert pjson["voice_name"] == "Charan (Male)"
-
-                # Unconfigured Cartesia key gracefully returns configured=False
-                app.state.settings = api_settings.model_copy(update={"cartesia_api_key": ""})
-                clear_cartesia_voice_cache()
-                unconf = await ac.get("/api/agent/cartesia-voices")
-                assert unconf.status_code == 200 and unconf.json()["configured"] is False
+                assert pjson["tts_provider"] == "bulbul:v4-flash"
+                assert pjson["voice_id"] == "chaitra_hi_customer"
+                assert pjson["voice_name"] == "Chaitra — Customer support"
     finally:
         async with db_pool.connection() as conn:
             await conn.execute(
-                "UPDATE agent_settings SET tts_provider = 'cartesia', cartesia_voices = '{}'::jsonb WHERE id = 1"
+                "UPDATE agent_settings SET tts_provider = 'sarvam', tts_speaker = 'aparna_hi_customer' WHERE id = 1"
             )
-        clear_cartesia_voice_cache()
         clear_backchannel_cache()
 
 

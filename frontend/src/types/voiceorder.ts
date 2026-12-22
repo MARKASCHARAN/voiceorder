@@ -158,7 +158,7 @@ export interface TelephonyStatus {
   status_callback_url: string;
 }
 
-export type TtsProviderMode = "cartesia";
+export type TtsProviderMode = "sarvam" | "cartesia";
 
 export interface CartesiaVoiceOption {
   id: string;
@@ -201,6 +201,9 @@ export interface VoiceOption {
   id: string;
   label: string;
   lang: string;
+  name?: string;
+  role?: string;
+  description?: string;
 }
 
 export interface AgentSettingsResponse {

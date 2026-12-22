@@ -45,9 +45,11 @@ class Settings(BaseSettings):
     sarvam_llm_model: str = "sarvam-105b-conversations"
     sarvam_llm_base_url: str = "https://api.sarvam.ai/v1"
 
-    # Voice pipeline (Sarvam STT + Cartesia Sonic TTS)
+    # Voice pipeline (Sarvam STT + Sarvam bulbul:v4-flash TTS)
     sarvam_stt_model: str = "saaras:v4"
-    tts_provider: str = "cartesia"
+    sarvam_tts_model: str = "bulbul:v4-flash"
+    sarvam_tts_speaker: str = "aparna_hi_customer"
+    tts_provider: str = "sarvam"
     cartesia_api_key: str = ""
     cartesia_tts_model: str = "sonic-3.6"
     cartesia_api_version: str = "2026-08-14"

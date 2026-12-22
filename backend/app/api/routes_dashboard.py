@@ -579,13 +579,8 @@ async def preview_agent_voice(body: VoicePreviewRequest, request: Request) -> di
         tts_provider=tts_provider,
         cartesia_voice_id=cartesia_voice_id,
     )
-    cartesia_catalog = await list_cartesia_voices(request.app.state.settings, http_client=voice_client)
     voice_name = next(
-        (
-            f"{v.get('name')} ({'Male' if str(v.get('gender') or '').lower() in ('masculine', 'male') else 'Female' if str(v.get('gender') or '').lower() in ('feminine', 'female') else v.get('gender') or 'Voice'})"
-            for v in (cartesia_catalog.get("voices") or [])
-            if v.get("id") == cartesia_voice_id
-        ),
+        (v.get("label") for v in CURATED_BULBUL_V4_VOICES if v.get("id") == speaker),
         None,
     )
     return {
@@ -593,7 +588,7 @@ async def preview_agent_voice(body: VoicePreviewRequest, request: Request) -> di
         "text": sample,
         "language_code": tts.language_code,
         "tts_provider": tts.provider,
-        "voice_id": cartesia_voice_id,
+        "voice_id": speaker,
         "voice_name": voice_name,
         "audio_base64": tts.audio_base64,
         "error": tts.error,

@@ -1,18 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Play, RefreshCw, Save, Store, Volume2 } from "lucide-react";
+import { Check, Play, Save, Store, Volume2 } from "lucide-react";
 import {
   fetchAgentSettings,
   fetchRetailers,
   previewAgentVoice,
-  syncCartesiaVoices,
   updateAgentSettings,
   updateRetailerLanguage,
 } from "../api/client";
 import type {
   AgentSettings,
-  CartesiaCatalog,
   LanguageOption,
   Retailer,
+  VoiceOption,
 } from "../types/voiceorder";
 
 const LOCKED_LANGS = [
@@ -21,10 +20,10 @@ const LOCKED_LANGS = [
   { code: "en-IN", label: "English (India)" },
 ] as const;
 
-const DEFAULT_CARTESIA_VOICES: Record<string, string> = {
-  "te-IN": "",
-  "hi-IN": "",
-  "en-IN": "",
+const DEFAULT_LANGUAGE_VOICES: Record<string, string> = {
+  "te-IN": "kavitha_te_conversation",
+  "hi-IN": "aparna_hi_customer",
+  "en-IN": "roopa_en_conversational",
 };
 
 const DEFAULT_CUSTOM_GREETINGS: Record<string, string> = {
@@ -36,10 +35,9 @@ const DEFAULT_CUSTOM_GREETINGS: Record<string, string> = {
 export function AgentVoiceSettingsCard() {
   const [settings, setSettings] = useState<AgentSettings | null>(null);
   const [languages, setLanguages] = useState<LanguageOption[]>([]);
-  const [cartesiaCatalog, setCartesiaCatalog] = useState<CartesiaCatalog | null>(null);
+  const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [retailers, setRetailers] = useState<Retailer[]>([]);
   const [saving, setSaving] = useState(false);
-  const [syncingCartesia, setSyncingCartesia] = useState(false);
   const [savedBanner, setSavedBanner] = useState(false);
   const [previewLangBusy, setPreviewLangBusy] = useState<string | null>(null);
   const [previewStatus, setPreviewStatus] = useState<string | null>(null);
@@ -51,10 +49,10 @@ export function AgentVoiceSettingsCard() {
       .then((res) => {
         setSettings({
           ...res.settings,
-          tts_provider: "cartesia",
-          cartesia_voices: {
-            ...DEFAULT_CARTESIA_VOICES,
-            ...(res.settings.cartesia_voices || {}),
+          tts_provider: "sarvam",
+          language_voices: {
+            ...DEFAULT_LANGUAGE_VOICES,
+            ...(res.settings.language_voices || {}),
           },
           custom_greetings: {
             ...DEFAULT_CUSTOM_GREETINGS,
@@ -62,7 +60,7 @@ export function AgentVoiceSettingsCard() {
           },
         });
         setLanguages(res.languages);
-        setCartesiaCatalog(res.cartesia || null);
+        setVoices(res.voices || []);
       })
       .catch(() => {});
     fetchRetailers().then(setRetailers).catch(() => {});
@@ -107,14 +105,14 @@ export function AgentVoiceSettingsCard() {
     });
   }
 
-  function setCartesiaVoiceForLang(langCode: string, voiceId: string) {
+  function setVoiceForLang(langCode: string, speakerId: string) {
     if (!settings) return;
     setSettings({
       ...settings,
-      cartesia_voices: {
-        ...DEFAULT_CARTESIA_VOICES,
-        ...(settings.cartesia_voices || {}),
-        [langCode]: voiceId,
+      language_voices: {
+        ...DEFAULT_LANGUAGE_VOICES,
+        ...(settings.language_voices || {}),
+        [langCode]: speakerId,
       },
     });
   }
@@ -132,37 +130,27 @@ export function AgentVoiceSettingsCard() {
     });
   }
 
-  async function handleSyncCartesia() {
-    setSyncingCartesia(true);
-    try {
-      const cat = await syncCartesiaVoices(true);
-      setCartesiaCatalog(cat);
-    } finally {
-      setSyncingCartesia(false);
-    }
-  }
-
   async function handleSaveSettings() {
     if (!settings) return;
     setSaving(true);
     try {
       const res = await updateAgentSettings({
         ...settings,
-        tts_provider: "cartesia",
+        tts_provider: "sarvam",
       });
       setSettings({
         ...res.settings,
-        tts_provider: "cartesia",
-        cartesia_voices: {
-          ...DEFAULT_CARTESIA_VOICES,
-          ...(res.settings.cartesia_voices || {}),
+        tts_provider: "sarvam",
+        language_voices: {
+          ...DEFAULT_LANGUAGE_VOICES,
+          ...(res.settings.language_voices || {}),
         },
         custom_greetings: {
           ...DEFAULT_CUSTOM_GREETINGS,
           ...(res.settings.custom_greetings || {}),
         },
       });
-      if (res.cartesia) setCartesiaCatalog(res.cartesia);
+      setVoices(res.voices || []);
       setSavedBanner(true);
       window.setTimeout(() => setSavedBanner(false), 2000);
     } finally {
@@ -183,21 +171,21 @@ export function AgentVoiceSettingsCard() {
     setPreviewStatus(null);
     setPreviewError(null);
     try {
-      const cartesiaId =
-        (settings.cartesia_voices?.[langCode] || "").trim() ||
-        cartesiaCatalog?.recommended_defaults?.[langCode] ||
+      const speakerId =
+        (settings.language_voices?.[langCode] || "").trim() ||
+        DEFAULT_LANGUAGE_VOICES[langCode] ||
         undefined;
       const customText = (settings.custom_greetings?.[langCode] || "").trim() || undefined;
       const res = await previewAgentVoice({
         language_code: langCode,
         tts_pace: settings.tts_pace,
-        tts_provider: "cartesia",
-        cartesia_voice_id: cartesiaId,
+        tts_provider: "sarvam",
+        tts_speaker: speakerId,
         text: customText,
       });
       if (res.ok && res.audio_base64) {
         setPreviewStatus(
-          `${langCode}: ${res.voice_name ? `${res.voice_name} · ` : ""}${res.tts_provider || "cartesia"}`
+          `${langCode}: ${res.voice_name ? `${res.voice_name} · ` : ""}${res.tts_provider || "bulbul:v4-flash"}`
         );
         if (audioRef.current) audioRef.current.pause();
         const audio = new Audio(`data:audio/wav;base64,${res.audio_base64}`);
@@ -205,7 +193,7 @@ export function AgentVoiceSettingsCard() {
         await audio.play();
       } else {
         setPreviewError(
-          `Cartesia preview failed (${res.error || "No audio returned"}) — played browser voice fallback.`
+          `Sarvam preview failed (${res.error || "No audio returned"}) — played browser voice fallback.`
         );
         if ("speechSynthesis" in window) {
           const utter = new SpeechSynthesisUtterance(res.text);
@@ -231,7 +219,7 @@ export function AgentVoiceSettingsCard() {
                 Language & Voice Center
               </h3>
               <p className="text-xs text-[#57534E]">
-                Locked to Telugu (తెలుగు), Hindi / Hinglish (हिन्दी), and English powered exclusively by Cartesia Sonic 3.6 voices.
+                Locked to Telugu (తెలుగు), Hindi / Hinglish (हिन्दी), and English powered by Sarvam bulbul:v4-flash voices.
               </p>
             </div>
           </div>
@@ -250,45 +238,21 @@ export function AgentVoiceSettingsCard() {
           </div>
         </div>
 
-        {/* Cartesia Voice Library Engine & Sync */}
+        {/* Sarvam Voice Synthesis Engine */}
         <div className="vo-subcard p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-xs font-semibold text-[#111111]">
-                Voice Synthesis Engine: Cartesia Sonic 3.6
+                Voice Synthesis Engine: Sarvam bulbul:v4-flash
               </div>
               <div className="text-[11px] text-[#57534E]">
-                {cartesiaCatalog?.configured
-                  ? `Cartesia connected · ${cartesiaCatalog.voices.length} Telugu, Hindi, and English voices indexed · STT handled by Sarvam saaras:v4`
-                  : "Set CARTESIA_API_KEY in .env and sync to load Cartesia Voice Library voices."}
+                {voices.filter((v) => v.lang === "hi-IN").length} curated Hindi voices, {voices.filter((v) => v.lang === "te-IN").length} Telugu, and {voices.filter((v) => v.lang === "en-IN").length} English · STT handled by Sarvam saaras:v4
               </div>
-              {cartesiaCatalog?.error && (
-                <div className="mt-0.5 text-[11px] text-amber-700">
-                  Cartesia API note: {cartesiaCatalog.error}
-                </div>
-              )}
             </div>
 
-            <div className="flex items-center gap-2">
-              <span
-                className={`inline-flex items-center rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
-                  cartesiaCatalog?.configured
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                    : "border-amber-200 bg-amber-50 text-amber-700"
-                }`}
-              >
-                {cartesiaCatalog?.configured ? "Cartesia Only · Live" : "CARTESIA_API_KEY Missing"}
-              </span>
-              <button
-                type="button"
-                disabled={syncingCartesia}
-                onClick={handleSyncCartesia}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#EAE5DD] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#111111] transition hover:border-[#EA580C] disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3 w-3 ${syncingCartesia ? "animate-spin" : ""}`} />
-                {syncingCartesia ? "Syncing..." : "Sync Voice Library"}
-              </button>
-            </div>
+            <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">
+              Sarvam bulbul:v4-flash · Live
+            </span>
           </div>
           {previewError && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-800">
@@ -386,16 +350,14 @@ export function AgentVoiceSettingsCard() {
           </div>
         </div>
 
-        {/* Per-Language Cartesia Voice Persona & Opening Greeting */}
+        {/* Per-Language Sarvam Voice Persona & Opening Greeting */}
         <div className="grid gap-3 md:grid-cols-3">
           {LOCKED_LANGS.map((lang) => {
-            const cartesiaOptions =
-              cartesiaCatalog?.voices_by_lang?.[lang.code] ||
-              cartesiaCatalog?.voices ||
-              [];
-            const selectedCartesiaId = settings.cartesia_voices?.[lang.code] || "";
-            const recommendedCartesiaId = cartesiaCatalog?.recommended_defaults?.[lang.code] || "";
-            const recommendedVoiceObj = cartesiaOptions.find((v) => v.id === recommendedCartesiaId);
+            const langVoices = voices.filter((v) => v.lang === lang.code);
+            const selectedSpeakerId =
+              settings.language_voices?.[lang.code] || DEFAULT_LANGUAGE_VOICES[lang.code] || "";
+            const selectedVoiceObj =
+              langVoices.find((v) => v.id === selectedSpeakerId) || langVoices[0];
             const customGreeting = settings.custom_greetings?.[lang.code] || "";
 
             return (
@@ -415,48 +377,28 @@ export function AgentVoiceSettingsCard() {
 
                 <div>
                   <label className="block text-[11px] font-medium text-[#57534E]">
-                    Cartesia Voice Library (sonic-3.6)
+                    Sarvam Voice (bulbul:v4-flash)
                   </label>
                   <select
-                    value={
-                      cartesiaOptions.some((v) => v.id === selectedCartesiaId)
-                        ? selectedCartesiaId
-                        : ""
-                    }
-                    onChange={(e) => setCartesiaVoiceForLang(lang.code, e.target.value)}
-                    disabled={!cartesiaOptions.length}
+                    value={selectedVoiceObj?.id || ""}
+                    onChange={(e) => setVoiceForLang(lang.code, e.target.value)}
+                    disabled={!langVoices.length}
                     className="mt-1 w-full rounded-xl border border-[#EAE5DD] bg-white px-2.5 py-1.5 text-xs text-[#111111] focus:border-[#EA580C] focus:outline-none disabled:bg-stone-50 disabled:text-stone-400"
                   >
-                    <option value="">
-                      {recommendedVoiceObj
-                        ? `Auto Recommended: ${recommendedVoiceObj.name}${recommendedVoiceObj.gender === "masculine" ? " (Male)" : recommendedVoiceObj.gender === "feminine" ? " (Female)" : ""}`
-                        : cartesiaOptions.length
-                          ? "Auto Recommended Voice"
-                          : "Sync with CARTESIA_API_KEY or paste UUID below"}
-                    </option>
-                    {cartesiaOptions.map((cv) => {
-                      const g =
-                        cv.gender === "masculine"
-                          ? "Male"
-                          : cv.gender === "feminine"
-                            ? "Female"
-                            : cv.gender;
-                      return (
-                        <option key={`${lang.code}-${cv.id}`} value={cv.id}>
-                          {cv.name}
-                          {g ? ` · ${g}` : ""}
-                          {cv.is_featured ? " ★" : ""}
-                        </option>
-                      );
-                    })}
+                    {langVoices.map((v) => (
+                      <option key={`${lang.code}-${v.id}`} value={v.id}>
+                        {v.label}
+                      </option>
+                    ))}
                   </select>
-                  <input
-                    type="text"
-                    value={selectedCartesiaId}
-                    onChange={(e) => setCartesiaVoiceForLang(lang.code, e.target.value)}
-                    placeholder="Or paste Cartesia voice UUID..."
-                    className="mt-1.5 w-full rounded-xl border border-[#EAE5DD] bg-white px-2.5 py-1.5 font-mono text-[11px] text-[#111111] placeholder:font-sans placeholder:text-stone-400 focus:border-[#EA580C] focus:outline-none"
-                  />
+                  {selectedVoiceObj?.description && (
+                    <p className="mt-1.5 text-[11px] leading-snug text-[#57534E]">
+                      {selectedVoiceObj.role ? (
+                        <span className="font-semibold text-[#111111]">{selectedVoiceObj.role}: </span>
+                      ) : null}
+                      {selectedVoiceObj.description}
+                    </p>
+                  )}
                 </div>
 
                 <div>

@@ -40,19 +40,21 @@ SUPPORTED_LANGUAGES = [
 ALLOWED_LANGUAGE_CODES = {"te-IN", "hi-IN", "en-IN"}
 
 CURATED_BULBUL_V4_VOICES = [
-    {"id": "kavitha_te_conversation", "label": "Kavitha — Telugu Conversational", "lang": "te-IN"},
-    {"id": "pooja_te_conversation", "label": "Pooja — Telugu Warm", "lang": "te-IN"},
-    {"id": "tarun_te_narration", "label": "Tarun — Telugu Male", "lang": "te-IN"},
-    {"id": "shubh_enhi_ads", "label": "Shubh — Hindi/English Balanced", "lang": "hi-IN"},
-    {"id": "simran_enhi_customer", "label": "Simran — Hindi/English Customer Care", "lang": "hi-IN"},
-    {"id": "ishita_enhi_customer", "label": "Ishita — Hindi/English Warm", "lang": "hi-IN"},
-    {"id": "aayan_hi_conversational", "label": "Aayan — Hindi Male Conversational", "lang": "hi-IN"},
-    {"id": "kavya_hi_conversational", "label": "Kavya — Hindi Female Conversational", "lang": "hi-IN"},
-    {"id": "shubh_hi_ecomm", "label": "Shubh — Hindi Order Desk", "lang": "hi-IN"},
-    {"id": "simran_hi_sales", "label": "Simran — Hindi Sales Desk", "lang": "hi-IN"},
-    {"id": "ishita_en_customer", "label": "Ishita — Indian English Warm", "lang": "en-IN"},
-    {"id": "simran_en_customer", "label": "Simran — Indian English Customer", "lang": "en-IN"},
-    {"id": "dev_en_conversational", "label": "Dev — Indian English Male", "lang": "en-IN"},
+    {"id": "kavitha_te_conversation", "label": "Kavitha — Telugu Conversational", "name": "Kavitha", "role": "Conversational", "description": "Telugu conversational female voice.", "lang": "te-IN"},
+    {"id": "pooja_te_conversation", "label": "Pooja — Telugu Warm", "name": "Pooja", "role": "Conversational", "description": "Warm Telugu female voice.", "lang": "te-IN"},
+    {"id": "tarun_te_narration", "label": "Tarun — Telugu Male", "name": "Tarun", "role": "Narration", "description": "Telugu male voice.", "lang": "te-IN"},
+    {"id": "aparna_hi_customer", "label": "Aparna — Customer support", "name": "Aparna", "role": "Customer support", "description": "A professional, breathy and low female voice.", "lang": "hi-IN"},
+    {"id": "chaitra_hi_customer", "label": "Chaitra — Customer support", "name": "Chaitra", "role": "Customer support", "description": "A warm and brisk female voice.", "lang": "hi-IN"},
+    {"id": "sarika_hi_conversation", "label": "Sarika — Conversational", "name": "Sarika", "role": "Conversational", "description": "A friendly, low and soft-spoken female voice.", "lang": "hi-IN"},
+    {"id": "amit_hi_conversational", "label": "Amit — Conversational", "name": "Amit", "role": "Conversational", "description": "A flowing male voice.", "lang": "hi-IN"},
+    {"id": "ashutosh_hi_conversational", "label": "Ashutosh — Conversational", "name": "Ashutosh", "role": "Conversational", "description": "A brisk, flat and light male voice.", "lang": "hi-IN"},
+    {"id": "sumit_hi_conversational", "label": "Sumit — Conversational", "name": "Sumit", "role": "Conversational", "description": "A friendly, high and hushed male voice.", "lang": "hi-IN"},
+    {"id": "aayan_hi_conversational", "label": "Aayan — Conversational", "name": "Aayan", "role": "Conversational", "description": "A friendly, fast and expressive male voice.", "lang": "hi-IN"},
+    {"id": "tarun_hi_sales", "label": "Tarun — Sales", "name": "Tarun", "role": "Sales", "description": "A confident, fast and expressive male voice.", "lang": "hi-IN"},
+    {"id": "roopa_en_conversational", "label": "Roopa — Conversational", "name": "Roopa", "role": "Conversational", "description": "A friendly, expressive and full female voice.", "lang": "en-IN"},
+    {"id": "simran_en_conversation", "label": "Simran — Conversational", "name": "Simran", "role": "Conversational", "description": "A friendly, low and expressive female voice.", "lang": "en-IN"},
+    {"id": "deven_en_conversation", "label": "Deven — Conversational", "name": "Deven", "role": "Conversational", "description": "A very high, brisk and flat male voice.", "lang": "en-IN"},
+    {"id": "zarina_en_conversation", "label": "Zarina — Conversational", "name": "Zarina", "role": "Conversational", "description": "A deep, full and flowing female voice.", "lang": "en-IN"},
 ]
 
 ALLOWED_VOICE_IDS = {v["id"] for v in CURATED_BULBUL_V4_VOICES}
@@ -63,16 +65,16 @@ VOICES_BY_LANG = {
 
 DEFAULT_LANGUAGE_VOICES = {
     "te-IN": "kavitha_te_conversation",
-    "hi-IN": "shubh_enhi_ads",
-    "en-IN": "ishita_en_customer",
+    "hi-IN": "aparna_hi_customer",
+    "en-IN": "roopa_en_conversational",
 }
 
 DEFAULT_AGENT_SETTINGS = {
     "default_language": "auto",
     "language_mode": "auto_mirror",
     "enabled_languages": ["te-IN", "hi-IN", "en-IN"],
-    "tts_provider": "cartesia",
-    "tts_speaker": "shubh_enhi_ads",
+    "tts_provider": "sarvam",
+    "tts_speaker": "aparna_hi_customer",
     "language_voices": dict(DEFAULT_LANGUAGE_VOICES),
     "cartesia_voices": {},
     "custom_greetings": {},
@@ -185,8 +187,8 @@ async def get_agent_settings(pool: Any) -> dict[str, Any]:
                 if row["default_language"] in {"auto", *ALLOWED_LANGUAGE_CODES}
                 else "auto"
             )
-            speaker = row["tts_speaker"] if row["tts_speaker"] in ALLOWED_VOICE_IDS else "shubh_enhi_ads"
-            provider_val = "cartesia"
+            speaker = row["tts_speaker"] if row["tts_speaker"] in ALLOWED_VOICE_IDS else "aparna_hi_customer"
+            provider_val = "sarvam"
             raw_mode = row["language_mode"] or "auto_mirror"
             if def_lang == "auto" and raw_mode == "fixed":
                 raw_mode = "auto_mirror"
@@ -274,11 +276,11 @@ async def update_agent_settings(
 
     candidate_speaker = (
         tts_speaker if tts_speaker is not None else current["tts_speaker"]
-    ).strip() or "shubh_enhi_ads"
+    ).strip() or "aparna_hi_customer"
     if candidate_speaker not in ALLOWED_VOICE_IDS:
-        candidate_speaker = "shubh_enhi_ads"
+        candidate_speaker = "aparna_hi_customer"
 
-    candidate_provider = "cartesia"
+    candidate_provider = "sarvam"
     candidate_mode = language_mode if language_mode in ("auto_mirror", "fixed") else current["language_mode"]
     if candidate_def == "auto" and candidate_mode == "fixed":
         candidate_mode = "auto_mirror"

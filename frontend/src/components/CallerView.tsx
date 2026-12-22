@@ -590,7 +590,7 @@ export function CallerView({
     previewAgentVoice({
       language_code: lang,
       tts_pace: 1.05,
-      tts_provider: "cartesia",
+      tts_provider: "sarvam",
       text: FILLER_PHRASES[lang],
     })
       .then((res) => {

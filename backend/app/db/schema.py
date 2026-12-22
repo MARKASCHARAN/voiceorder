@@ -201,7 +201,7 @@ SCHEMA_STATEMENTS: list[str] = [
         enabled_languages JSONB NOT NULL DEFAULT '["te-IN", "hi-IN", "en-IN"]'::jsonb,
         tts_speaker TEXT NOT NULL DEFAULT 'shubh_enhi_ads',
         tts_provider TEXT NOT NULL DEFAULT 'cartesia',
-        language_voices JSONB NOT NULL DEFAULT '{"te-IN": "kavitha_te_conversation", "hi-IN": "shubh_enhi_ads", "en-IN": "ishita_en_customer"}'::jsonb,
+        language_voices JSONB NOT NULL DEFAULT '{"te-IN": "kavitha_te_conversation", "hi-IN": "aparna_hi_customer", "en-IN": "roopa_en_conversational"}'::jsonb,
         cartesia_voices JSONB NOT NULL DEFAULT '{}'::jsonb,
         custom_greetings JSONB NOT NULL DEFAULT '{}'::jsonb,
         tts_pace REAL NOT NULL DEFAULT 1.0 CHECK (tts_pace >= 0.5 AND tts_pace <= 2.0),
@@ -248,7 +248,7 @@ SCHEMA_STATEMENTS: list[str] = [
         'auto_mirror',
         '["te-IN", "hi-IN", "en-IN"]'::jsonb,
         'shubh_enhi_ads',
-        '{"te-IN": "kavitha_te_conversation", "hi-IN": "shubh_enhi_ads", "en-IN": "ishita_en_customer"}'::jsonb,
+        '{"te-IN": "kavitha_te_conversation", "hi-IN": "aparna_hi_customer", "en-IN": "roopa_en_conversational"}'::jsonb,
         '{}'::jsonb,
         1.0,
         '',
@@ -261,7 +261,7 @@ SCHEMA_STATEMENTS: list[str] = [
     UPDATE agent_settings
     SET enabled_languages = '["te-IN", "hi-IN", "en-IN"]'::jsonb,
         default_language = CASE WHEN default_language IN ('auto', 'te-IN', 'hi-IN', 'en-IN') THEN default_language ELSE 'auto' END,
-        language_voices = '{"te-IN": "kavitha_te_conversation", "hi-IN": "shubh_enhi_ads", "en-IN": "ishita_en_customer"}'::jsonb,
+        language_voices = '{"te-IN": "kavitha_te_conversation", "hi-IN": "aparna_hi_customer", "en-IN": "roopa_en_conversational"}'::jsonb,
         tts_speaker = CASE WHEN tts_speaker LIKE '%_te_%' OR tts_speaker LIKE '%_hi_%' OR tts_speaker LIKE '%_enhi_%' OR tts_speaker LIKE '%_en_%' THEN tts_speaker ELSE 'shubh_enhi_ads' END,
         updated_at = NOW()
     WHERE id = 1 AND (language_voices = '{}'::jsonb OR NOT (enabled_languages @> '["te-IN", "hi-IN", "en-IN"]'::jsonb AND enabled_languages <@ '["te-IN", "hi-IN", "en-IN"]'::jsonb AND (language_voices ? 'te-IN')))
